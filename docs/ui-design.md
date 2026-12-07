@@ -1,6 +1,6 @@
 # UI Design
 
-Interface principles for the egui front end. Every screen in the GUI crate follows this document. When a screen needs to break a rule, record the reason in a comment on that screen.
+Interface principles for the egui front end. Every screen in the app crate follows this document. When a screen needs to break a rule, record the reason in a comment on that screen.
 
 ## Principles
 

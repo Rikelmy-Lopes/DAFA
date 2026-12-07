@@ -1,76 +1,190 @@
 # Architecture
 
-Structure, boundaries and storage locations. Rules for writing code live in [AGENTS.md](../AGENTS.md); do not repeat them here.
+Structure, boundaries and data locations. Mandatory rules are in [AGENTS.md](../AGENTS.md); interface behavior is in [UI Design](ui-design.md). This file owns structure and data.
 
 ## Goals
 
 - Download manager with an embedded browser: browse, capture and queue without leaving the app.
 - Domain logic free of egui, `wry`, the filesystem and the network.
-- Every user action expressed as a command.
+- Every user action expressed as a command with a stable ID; results published as events.
 - Configuration and logs discoverable by the user.
 
-## Style
+## Principles
 
-Command Pattern + Clean Architecture + SOLID. UI intent becomes a `Command` value, a dispatcher executes it and publishes events.
+- **Clean Architecture:** dependencies point inward. The domain has no external dependencies; the application depends on the domain and on ports it declares; infrastructure implements those ports; the composition root wires them together.
+- **Command Pattern:** a UI intent becomes a `Command` value. A dispatcher executes it through an application use case and publishes events. The UI polls results; it does not run work inline.
+- **Single responsibility:** a module, file or type has one reason to change. Extract a helper rather than nest behavior.
+- **Headless core:** `core` builds and tests on a machine with no display.
 
 ## Crate split
 
-The workspace contains two crates: `crates/core` (`dafa-core`) and `crates/gui` (`dafa-gui`).
+The workspace contains two crates: `crates/core` (`dafa-core`) and `crates/app` (`dafa-app`).
 
-| Crate | Responsibility |
+| Crate | Owns | Constraint |
+|-------|-----|------------|
+| `core` | Domain, application use cases, events, and infrastructure adapters | Headless. No egui, `wry` or GUI types. |
+| `app` | eframe/egui rendering, view models, the wry webview and the composition root | Depends on `core`'s public API only. Never calls `core::infrastructure`. |
+
+Dependency direction:
+
+```text
+app ──> core::application, core::domain
+          │
+core::application ──> core::domain
+core::infrastructure ──> core::application, core::domain
+core::domain ──> (nothing)
+```
+
+Inside `core`, the layers are modules:
+
+| Layer | Responsibility |
 |-------|----------------|
-| core  | Domain, application and infrastructure adapters. Headless. |
-| gui   | eframe/egui rendering, view models, wry webview, composition root. Depends on `core`. |
-
-`core` must build and test on a machine with no display.
-
-Inside `core`, the Clean Architecture layers are modules:
-
-| Layer            | Responsibility |
-|------------------|----------------|
-| `domain`         | Entities, value objects, errors, port traits, pure rules |
-| `application`    | Commands, queries, use cases, events |
+| `domain` | Entities, value objects, errors, port traits and pure rules |
+| `application` | Commands, queries, use cases and domain events |
 | `infrastructure` | Adapters for config, logging, i18n, HTTP transport and filesystem |
 
-Inside `gui`, presentation holds screens, widgets and view models. The composition root builds the context and starts the application.
+Inside `app`, `ui` holds screens and widgets, `viewmodel` holds screen state and command methods, and `webview` holds the embedded browser adapter. The composition root builds the context and starts the application.
 
-Ports are traits that the domain declares; adapters implement them; the composition root injects them.
+Ports are declared by the layer that needs them, implemented by infrastructure, and injected by the composition root. The application orchestrates use cases; it does not call concrete adapters directly.
 
-## Storage
+## Project structure
 
-Three durable data locations:
+```text
+dafa/
+├── crates/
+│   ├── core/
+│   │   └── src/
+│   └── app/
+│       └── src/
+├── locales/
+├── docs/
+└── Cargo.toml
+```
 
-| Data   | Windows                                      | Linux |
-|--------|----------------------------------------------|-------|
-| Config | `%LOCALAPPDATA%\DAFA\config.json` | `$XDG_CONFIG_HOME/dafa/config.json` |
-| Logs   | `%LOCALAPPDATA%\DAFA\logs\`       | `$XDG_STATE_HOME/dafa/logs/` |
-| Downloads | `%USERPROFILE%\Downloads`                  | `~/Downloads` |
+Add modules under these boundaries. A new concern belongs in the layer that owns its rule, not in whichever crate happens to need it first.
 
-Downloaded files go to the OS Downloads folder; `AppPaths` resolves the per-user location.
+## Execution flow
 
-Catalogs live in the repository's `locales/` directory and are embedded in the executable at build time; they are not files on disk at runtime. A missing or malformed config falls back to defaults, logs a warning and informs the user. Config writes are atomic.
+1. A widget raises an intent. The view model creates a `Command` value; the widget contains no business rules.
+2. The dispatcher validates the command and dispatches it to its application use case.
+3. The use case loads or updates domain objects, enforces invariants and calls ports.
+4. Infrastructure adapters perform network, filesystem, config, logging or i18n work.
+5. The use case emits domain events. The dispatcher publishes them to the GUI.
+6. The view model applies events and repaints. The UI thread polls results; it never blocks on network or disk.
 
-The config stores user preferences such as locale, theme, concurrency, segment count, webview toggle and log level.
+Reads use queries; writes use commands. The webview is a GUI adapter, not a core port: it reports links and messages to the composition root, and the application enqueues captures through a use case. Core never sees `wry`.
+
+## Domain model
+
+| Concept | Responsibility |
+|---------|----------------|
+| `Download` | Identity, source URL, destination, state, progress and last error |
+| `DownloadState` | `Queued`, `Running`, `Paused`, `Completed`, `Failed`, `Cancelled` |
+| `Segment` | Index, byte range and progress for a segmented transfer |
+| `Queue` | Ordering, concurrency limits and membership operations |
+
+The queue owns ordering and concurrency. A download owns its state and progress. A link captured from the webview becomes a download request; it is not a separate long-lived domain entity.
+
+```text
+Queued -> Running -> Completed
+Queued/Running -> Paused -> Running
+Running/Paused -> Failed
+Failed -> Queued (retry) or Cancelled
+Queued/Running/Paused/Failed -> Cancelled
+```
+
+`Completed` and `Cancelled` are terminal. Remove is a queue operation, not a state. Progress is monotonic within a run and bounded by the total size.
+
+Domain events include `DownloadQueued`, `DownloadStarted`, `DownloadProgress`, `DownloadPaused`, `DownloadResumed`, `DownloadCompleted`, `DownloadFailed`, `DownloadCancelled` and `QueueChanged`. Progress is coalesced before it reaches the UI; the UI does not need every transport chunk.
+
+## Ports and adapters
+
+| Port | Adapter | Responsibility |
+|------|---------|----------------|
+| `DownloadTransport` | HTTP transport adapter | Range requests, segment transfers, resume, cancellation and progress |
+| `DownloadStorage` | Filesystem adapter | Temporary files, byte writes, resume offsets, atomic publication and deletion |
+| `ConfigRepository` | JSON config adapter | Load, validate, migrate and atomically save configuration |
+| `Logger` | Logging adapter | Structured logs, rotation and redaction |
+| `TranslationProvider` | Catalog adapter | Key lookup with English fallback |
+| `Clock` | System clock adapter | Timestamps for events and logs |
+| `IdGenerator` | ID adapter | Download and queue identifiers |
+
+The webview is intentionally absent from this table. It lives in `app`; the composition root bridges its messages into application commands and events.
+
+A new transport or storage backend implements the existing port. Change the domain only when the domain concept, invariant or port itself changes.
+
+## Configuration
+
+`AppPaths` resolves the per-user locations. Code contains no path literals.
+
+| Data | Windows | Linux |
+|------|---------|-------|
+| Config | `%LOCALAPPDATA%\DAFA\config.json` | `$XDG_CONFIG_HOME/dafa/config.json` (default `~/.config/dafa/config.json`) |
+| Logs | `%LOCALAPPDATA%\DAFA\logs\` | `$XDG_STATE_HOME/dafa/logs/` (default `~/.local/state/dafa/logs/`) |
+| Downloads | `%USERPROFILE%\Downloads` | `~/Downloads` |
+
+Initial config schema:
+
+| Field | Type | Default | Purpose |
+|-------|------|---------|---------|
+| `version` | integer | `1` | Schema version for migration |
+| `locale` | string | `en` | Interface language |
+| `theme` | `system` \| `light` \| `dark` | `system` | Colour theme |
+| `max_concurrent_downloads` | positive integer | `2` | Global download limit |
+| `segment_count` | positive integer | `4` | Segments per download |
+| `webview_enabled` | boolean | `true` | Embedded browser visibility |
+| `log_level` | `error` \| `warn` \| `info` \| `debug` \| `trace` | `info` | Minimum log level |
+
+The config adapter owns defaults, validation and migration. A missing file is created with defaults. A malformed file falls back to defaults, logs a warning and informs the user. An invalid known field falls back to that field's default; unknown fields are ignored. Unsupported versions are logged and fall back to defaults. Saves are atomic: write a temporary file in the same directory, flush it, then rename it into place. The log level is read once before the logger starts.
+
+The transport may reduce `segment_count` when the server does not support ranges. Effective concurrency is the smaller of the configured download limit and available segment workers.
 
 ## Logging
 
-Written under the logs directory with daily rotation and a bounded number of retained files. The level comes from config, read once before the logger starts.
+Logs go under the logs directory. The logger writes daily, applies a per-file size cap and retains a bounded number of files; the oldest are deleted. Entries include timestamp, level, event or context, a stable download ID where one exists, and a message. Record download start, progress checkpoints, pause, resume, completion, failure and cancellation, plus config and webview lifecycle problems.
+
+Never log secrets, credentials or a full URL with a query string. Log a redacted URL or the download ID instead. If a log file cannot be written, the application keeps working. Log messages are for developers and are not translated.
 
 ## i18n
 
-- English is the only shipped language. The catalog lives in `locales/en.json` and is embedded in the executable.
-- Other languages can be added later as files in `locales/`; the lookup falls back to English.
+- English is the only shipped language. The catalog is `locales/en.json`, embedded at build time; no catalog is read from disk at runtime.
+- Additional languages can be added as catalog files. Lookup falls back to English.
+- A key missing from English is a defect and is caught by catalog tests.
 - Date and time formatting follow the selected language, not the OS locale.
-- String handling follows [AGENTS.md](../AGENTS.md) rule 8.
+- All user-visible text comes from the catalog. See [AGENTS.md](../AGENTS.md) rule 8.
 
-## Concurrency
+## Concurrency and lifecycle
 
-The webview engine owns its platform UI-thread lifecycle and communicates only by message passing. The non-blocking rule is [AGENTS.md](../AGENTS.md) rule 10.
+The egui thread owns UI state. The webview owns its platform UI-thread lifecycle and communicates only by messages. Download and filesystem work runs on background workers; results cross back through channels or messages. Only the UI thread touches egui state.
+
+Segment transfers are bounded by both `segment_count` and the global download limit. The storage adapter coordinates byte writes so segments do not corrupt the destination. Cancellation is cooperative: workers stop at checkpoints, and the use case decides whether partial data is kept for resume or removed. Shutdown stops new work, waits for or cancels active work, flushes logs and saves configuration atomically.
+
+There is no global mutable state. The composition root owns the object graph and injects it.
 
 ## Errors
 
-Error handling follows [AGENTS.md](../AGENTS.md) rule 6. Error presentation follows [UI Design](ui-design.md).
+Errors are typed at module boundaries. The concrete ban on panics and unwraps outside tests is in [AGENTS.md](../AGENTS.md) rule 6. This section defines the categories:
+
+| Category | Examples | Handling |
+|----------|----------|----------|
+| Domain | Invalid transition, invalid progress, invalid queue operation | Reject the command; no partial state change |
+| Application | Queue limit, unsupported transfer, retry exhausted | Return a typed use-case error; update domain state first |
+| Infrastructure | Transport failure, filesystem failure, config read/write failure | Adapt to a typed error; preserve retry where safe |
+
+Cancellation is not a failure. The application maps infrastructure errors to user-facing categories; the mapping policy is here, and the presentation is in [UI Design](ui-design.md). Error logs include the download ID and actionable context, never secrets or full query strings.
 
 ## Extensibility
 
-New protocol: a new transport adapter. New screen: a screen, a view model and the commands it raises. New language: another file in `locales/`. None of these change the domain.
+- **New protocol or transport:** implement `DownloadTransport`. Add a domain port or variant only when the protocol introduces a new concept.
+- **New storage backend:** implement `DownloadStorage`.
+- **New screen:** add a GUI screen, view model and commands. Add a core use case only when a new rule or workflow needs it.
+- **New language:** add a catalog file. No code change.
+- **New platform:** add an adapter behind an existing port. Core should not change.
+
+Domain changes are limited to concepts, invariants or ports. UI changes stay in `app` unless they expose a new command.
+
+## Related documents
+
+- Rules: [AGENTS.md](../AGENTS.md)
+- Interface behavior: [UI Design](ui-design.md)
+- Implementation status: [status.md](status.md)

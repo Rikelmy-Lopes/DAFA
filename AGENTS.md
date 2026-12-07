@@ -31,9 +31,9 @@ cargo test
 
 1. **One responsibility per file, folder and method.** If a method needs "and" to describe it, split it.
 2. **Every feature and every bug fix ships with tests.** A bug fix adds a test that fails before the fix and passes after.
-3. **Tests are unit tests only.** Unit tests live in the same file as the code. Use `#[cfg(test)] mod tests`. There are no integration tests and no `tests/` directories. No test may depend on the `gui` crate or require a display; every test runs headless against `core`.
-4. **Two crates, nothing else.** `core` holds domain, application and infrastructure. `gui` holds rendering, view models, the webview and the composition root. `gui` depends on `core`; `core` never depends on `gui`.
-5. **Respect layer direction.** `domain` depends on nothing, `application` on `domain`, `infrastructure` on both. `gui` uses only `core`'s public API, never `core::infrastructure`.
+3. **Tests are unit tests only.** Unit tests live in the same file as the code. Use `#[cfg(test)] mod tests`. There are no integration tests and no `tests/` directories. No test may depend on the `app` crate or require a display; every test runs headless against `core`.
+4. **Two crates, nothing else.** `core` holds domain, application and infrastructure. `app` holds rendering, view models, the webview and the composition root. `app` depends on `core`; `core` never depends on `app`.
+5. **Respect layer direction.** `domain` depends on nothing, `application` on `domain`, `infrastructure` on both. `app` uses only `core`'s public API, never `core::infrastructure`.
 6. **Every error is handled.** `unwrap`, `expect`, `panic!`, `todo!` and `unimplemented!` are forbidden outside tests. Return typed errors (one `thiserror` enum per module boundary) and let the UI render them.
 7. **No path literals.** All filesystem locations come from `AppPaths` in `core`. Only the config file and the logs live in the platform's local app-data directory (`%LOCALAPPDATA%` on Windows, the XDG directories on Linux).
 8. **No user-visible string literals in widgets.** Every label, tooltip and error comes from the i18n catalog through `t("dotted.key")`. Keys are dotted and lowercase.

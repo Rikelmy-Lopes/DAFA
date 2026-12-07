@@ -10,7 +10,7 @@ This repository contains documentation only. There is no Rust implementation yet
 
 - [README.md](../README.md): project overview, feature list, status, build pointers and documentation links.
 - [AGENTS.md](../AGENTS.md): commands, hard rules, conventions, workflow checklists and documentation ownership.
-- [architecture.md](architecture.md): goals, crate and layer split, storage, logging, i18n, concurrency, errors and extensibility.
+- [architecture.md](architecture.md): goals, principles, crate and layer split, execution flow, domain model, ports, configuration, storage, logging, i18n, concurrency, errors and extensibility.
 - [ui-design.md](ui-design.md): principles, screens, visual language, states, interaction, accessibility and formatting.
 
 These are documentation deliverables. None of the described runtime behaviour exists yet.
@@ -39,4 +39,3 @@ No build, test, lint or platform check has been run. There is no `Cargo.toml` or
 
 - [README.md](../README.md) says the code follows the documents, but no code exists yet.
 - [README.md](../README.md) refers to release commands that are not in [AGENTS.md](../AGENTS.md).
-- [architecture.md](architecture.md) says a new protocol requires no domain change; this is unvalidated and likely incomplete because domain ports would normally need a new or adjusted trait.
