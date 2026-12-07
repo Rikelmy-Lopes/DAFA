@@ -127,7 +127,6 @@ Initial config schema:
 
 | Field | Type | Default | Purpose |
 |-------|------|---------|---------|
-| `version` | integer | `1` | Schema version for migration |
 | `locale` | string | `en` | Interface language |
 | `theme` | `system` \| `light` \| `dark` | `system` | Colour theme |
 | `max_concurrent_downloads` | positive integer | `2` | Global download limit |
@@ -147,9 +146,8 @@ Never log secrets, credentials or a full URL with a query string. Log a redacted
 
 ## i18n
 
-- English is the only shipped language. The catalog is `locales/en.json`, embedded at build time; no catalog is read from disk at runtime.
-- Additional languages can be added as catalog files. Lookup falls back to English.
-- A key missing from English is a defect and is caught by catalog tests.
+- English is the only shipped language and the fixed fallback. The catalog is `locales/en.json`, embedded at build time; no catalog is read from disk at runtime.
+- Additional languages can be added as catalog files. A key missing from the selected language resolves in English. Lookup never falls back to the OS locale or another language.
 - Date and time formatting follow the selected language, not the OS locale.
 - All user-visible text comes from the catalog. See [AGENTS.md](../AGENTS.md) rule 8.
 
