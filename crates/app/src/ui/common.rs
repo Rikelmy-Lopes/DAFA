@@ -39,3 +39,13 @@ pub fn heading(ui: &mut egui::Ui, text: &str, theme: &Theme) {
         RichText::new(text).size(theme.typography.title).strong(),
     ));
 }
+
+/// Paints a modal backdrop behind a dialog.
+pub fn paint_backdrop(ui: &mut egui::Ui, rect: egui::Rect, theme: &Theme) {
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::same(theme.shape.corner),
+        theme.palette.surface,
+    );
+}

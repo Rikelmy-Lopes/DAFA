@@ -900,9 +900,6 @@ dependencies = [
  "eframe",
  "serde",
  "serde_json",
- "tempfile",
- "tracing",
- "url",
  "wry",
 ]
 

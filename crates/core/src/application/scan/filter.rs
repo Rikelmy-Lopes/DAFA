@@ -58,7 +58,7 @@ impl FileType {
 
     /// Returns true when a scanner is wired for this type in this build.
     pub fn is_available(self) -> bool {
-        matches!(self, FileType::Images)
+        crate::application::scan::scanner::registered(self).is_some()
     }
 }
 

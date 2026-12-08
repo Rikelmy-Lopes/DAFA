@@ -23,6 +23,7 @@ pub use application::events::DomainEvent;
 pub use application::formatting::{
     format_elapsed, format_progress, format_progress_with_unknown, format_size,
 };
+pub use application::naming::sanitize_file_name;
 pub use application::ports::{
     Clock, ConfigRepository, DownloadStorage, DownloadTransport, IdGenerator, Logger, StorageError,
     TransferOutcome, TransferRequest, TranslationProvider, TransportError,

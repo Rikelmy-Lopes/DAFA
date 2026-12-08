@@ -58,6 +58,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let (event_sender, event_receiver) = mpsc::channel();
 
     let current = settings.current()?;
+    let title_locale = current.locale.clone();
     let service = Arc::new(DownloadService::new(
         ServicePorts {
             transport,
@@ -75,7 +76,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     });
     let dispatcher = Arc::new(CommandDispatcher::new(context));
     let downloads_dir: PathBuf = paths.downloads_dir().to_path_buf();
-    let title = catalog.translate("en", "app.title");
+    let title = catalog.translate(&title_locale, "app.title");
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

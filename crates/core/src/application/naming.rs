@@ -31,6 +31,29 @@ pub fn unique_path(path: &Path, is_free: impl Fn(&Path) -> bool) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Replaces characters that are invalid in a file name.
+pub fn sanitize_file_name(value: &str) -> String {
+    let mut name: String = value
+        .chars()
+        .map(|character| {
+            if matches!(
+                character,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            ) {
+                '_'
+            } else {
+                character
+            }
+        })
+        .collect();
+    name = name.trim().trim_matches('.').to_owned();
+    if name.is_empty() {
+        "download".to_owned()
+    } else {
+        name
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -71,5 +94,31 @@ mod tests {
             unique_path(Path::new("README"), |path| !taken(path)),
             PathBuf::from("README-1")
         );
+    }
+
+    #[test]
+    fn replaces_characters_that_are_invalid_in_a_file_name() {
+        assert_eq!(
+            sanitize_file_name("a/b:c*d?e\"f<g>h|i.j"),
+            "a_b_c_d_e_f_g_h_i.j"
+        );
+    }
+
+    #[test]
+    fn trims_spaces_and_dots_from_the_ends() {
+        assert_eq!(sanitize_file_name("  report .pdf "), "report .pdf");
+        assert_eq!(sanitize_file_name(" .hidden "), "hidden");
+    }
+
+    #[test]
+    fn falls_back_to_download_for_an_empty_name() {
+        assert_eq!(sanitize_file_name(""), "download");
+        assert_eq!(sanitize_file_name("   "), "download");
+        assert_eq!(sanitize_file_name("..."), "download");
+    }
+
+    #[test]
+    fn keeps_a_normal_name() {
+        assert_eq!(sanitize_file_name("archive.tar.gz"), "archive.tar.gz");
     }
 }

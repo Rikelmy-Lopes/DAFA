@@ -35,7 +35,7 @@ pub enum DialogAction {
     /// The dialog is still open.
     None,
     /// The user confirmed the shown metadata.
-    Start(DownloadPrompt),
+    Start,
     /// The user discarded the download.
     Cancel,
 }
@@ -46,9 +46,9 @@ pub fn show(
     prompt: &mut DownloadPrompt,
     labels: &DialogLabels,
     theme: &Theme,
+    focus: bool,
 ) -> DialogAction {
     let mut action = DialogAction::None;
-    let mut first_response: Option<egui::Response> = None;
     egui::Window::new(&labels.title)
         .collapsible(false)
         .resizable(false)
@@ -63,8 +63,8 @@ pub fn show(
                     .hint_text(labels.file_name.clone()),
             );
             let name_changed = name_response.changed();
-            if first_response.is_none() {
-                first_response = Some(name_response);
+            if focus {
+                name_response.request_focus();
             }
             if name_changed {
                 prompt.set_file_name(&name);
@@ -95,9 +95,6 @@ pub fn show(
             let loc_response =
                 ui.add(egui::TextEdit::singleline(&mut location).desired_width(f32::INFINITY));
             let loc_changed = loc_response.changed();
-            if first_response.is_none() {
-                first_response = Some(loc_response);
-            }
             if loc_changed {
                 prompt.set_destination(&location);
             }
@@ -112,16 +109,11 @@ pub fn show(
                         .add(crate::ui::common::primary_button(&labels.start))
                         .clicked()
                     {
-                        action = DialogAction::Start(prompt.clone());
+                        action = DialogAction::Start;
                     }
                 });
             });
         });
-
-    // Request focus on the first text edit after the window is shown
-    if let Some(r) = first_response {
-        r.request_focus();
-    }
 
     action
 }
@@ -132,19 +124,7 @@ fn field_label(ui: &mut egui::Ui, text: &str, theme: &Theme) {
 
 /// Renders a byte count, or the fallback when the size is unknown.
 pub fn size_text(size_bytes: Option<u64>, unknown: &str) -> String {
-    let Some(bytes) = size_bytes else {
-        return unknown.to_owned();
-    };
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
+    size_bytes
+        .map(dafa_core::format_size)
+        .unwrap_or_else(|| unknown.to_owned())
 }

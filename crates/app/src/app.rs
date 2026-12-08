@@ -12,18 +12,10 @@ use eframe::egui::{self, RichText};
 
 use crate::theme::{self, Theme};
 use crate::ui;
+use crate::ui::common::paint_backdrop;
 use crate::ui::download_dialog::{show, DialogAction, DialogLabels};
 use crate::viewmodel::{BrowserCommand, Screen, ToastKind, ViewModel};
 use crate::webview::BrowserWebView;
-
-fn paint_backdrop(ui: &mut egui::Ui, rect: egui::Rect, theme: &Theme) {
-    let painter = ui.painter();
-    painter.rect_filled(
-        rect,
-        egui::CornerRadius::same(theme.shape.corner),
-        theme.palette.surface,
-    );
-}
 
 /// Root application state owned by the UI thread.
 pub struct DafaApp {
@@ -161,7 +153,6 @@ impl DafaApp {
             if !enabled {
                 self.webview = None;
             }
-            context.request_repaint();
             return;
         }
 
@@ -224,9 +215,10 @@ impl eframe::App for DafaApp {
                     let rect = ui.available_rect_before_wrap();
                     if rect.height() > theme.spacing.xl {
                         paint_backdrop(ui, rect, &theme);
+                        let focus = self.view_model.take_dialog_focus();
                         if let Some(prompt) = self.view_model.pending_download_mut() {
-                            match show(ui.ctx(), prompt, &labels, &theme) {
-                                DialogAction::Start(_) => {
+                            match show(ui.ctx(), prompt, &labels, &theme, focus) {
+                                DialogAction::Start => {
                                     self.view_model.start_pending_download();
                                 }
                                 DialogAction::Cancel => {

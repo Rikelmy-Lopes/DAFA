@@ -29,8 +29,15 @@ impl Command for RemoveDownload {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::application::commands::test_support::fixture;
+    use crate::application::commands::start_download::StartDownload;
+    use crate::application::commands::test_support::{fixture, fixture_with, Gate, GateTransport};
+    use crate::application::config::Config;
+    use crate::application::errors::ApplicationError;
+    use crate::domain::download::DownloadState;
+    use crate::domain::errors::DomainError;
     use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::thread;
 
     #[test]
     fn removes_a_queued_download() {
@@ -45,5 +52,36 @@ mod tests {
             .expect("execute");
 
         assert!(test.service.list_downloads().expect("list").is_empty());
+    }
+
+    #[test]
+    fn rejects_removing_a_running_download() {
+        let gate = Arc::new(Gate::default());
+        let test = fixture_with(Arc::new(GateTransport(gate.clone())), Config::default());
+        let id = test
+            .service
+            .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
+            .expect("queued");
+        let context = test.context();
+        let worker_id = id.clone();
+        let worker = thread::spawn(move || StartDownload::new(worker_id).execute(&context));
+        gate.wait_entered(1);
+
+        let result = RemoveDownload::new(id).execute(&test.context());
+
+        assert!(matches!(
+            result,
+            Err(ApplicationError::Domain(DomainError::InvalidTransition {
+                from: DownloadState::Running,
+                to: DownloadState::Cancelled,
+                ..
+            }))
+        ));
+        assert_eq!(
+            test.service.list_downloads().expect("list")[0].state(),
+            DownloadState::Running
+        );
+        gate.release();
+        worker.join().expect("join").expect("start");
     }
 }

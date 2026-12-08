@@ -43,12 +43,11 @@ impl Catalog {
 
 impl TranslationProvider for Catalog {
     fn translate(&self, locale: &str, key: &str) -> String {
-        let selected = self
-            .locales
-            .get(locale)
-            .or_else(|| self.locales.get(&self.fallback));
+        let selected = self.locales.get(locale);
+        let fallback = self.locales.get(&self.fallback);
         selected
             .and_then(|catalog| catalog.get(key))
+            .or_else(|| fallback.and_then(|catalog| catalog.get(key)))
             .cloned()
             .unwrap_or_else(|| key.to_owned())
     }
@@ -69,6 +68,20 @@ mod tests {
     #[test]
     fn english_key_resolves() {
         assert_eq!(catalog().translate("en", "app.title"), "DAFA");
+    }
+
+    #[test]
+    fn missing_key_falls_back_to_english_for_a_selected_locale() {
+        let mut catalog = catalog();
+        let mut german = BTreeMap::new();
+        german.insert("app.title".to_owned(), "DAFA DE".to_owned());
+        catalog.locales.insert("de".to_owned(), german);
+
+        assert_eq!(catalog.translate("de", "app.title"), "DAFA DE");
+        assert_eq!(
+            catalog.translate("de", "downloads.empty.title"),
+            "The queue is empty"
+        );
     }
 
     #[test]

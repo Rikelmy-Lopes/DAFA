@@ -13,7 +13,7 @@ use dafa_core::{
 };
 use eframe::egui;
 
-use crate::download_prompt::{sanitize_file_name, DownloadPrompt};
+use crate::download_prompt::DownloadPrompt;
 
 const TOAST_LIFETIME: Duration = Duration::from_secs(4);
 
@@ -119,6 +119,7 @@ pub struct ViewModel {
     current_url: String,
     browser_commands: Vec<BrowserCommand>,
     pending_download: Option<DownloadPrompt>,
+    dialog_focus: bool,
     confirmation: Option<DownloadAction>,
     toast: Option<Toast>,
     webview_failed: bool,
@@ -162,6 +163,7 @@ impl ViewModel {
             current_url: String::new(),
             browser_commands: Vec::new(),
             pending_download: None,
+            dialog_focus: false,
             confirmation: None,
             toast: None,
             webview_failed: false,
@@ -361,6 +363,12 @@ impl ViewModel {
             Err(error) => self.show_toast(error_key(&error), ToastKind::Error),
         }
         self.pending_download = Some(prompt);
+        self.dialog_focus = true;
+    }
+
+    /// Returns true once after the dialog opens, to request keyboard focus.
+    pub fn take_dialog_focus(&mut self) -> bool {
+        std::mem::take(&mut self.dialog_focus)
     }
 
     /// Returns the download waiting for confirmation for in-place editing.
@@ -526,7 +534,8 @@ impl ViewModel {
     }
 
     fn destination_for(&self, file_name: &str) -> PathBuf {
-        self.downloads_dir.join(sanitize_file_name(file_name))
+        self.downloads_dir
+            .join(dafa_core::sanitize_file_name(file_name))
     }
 
     fn show_toast(&mut self, key: &str, kind: ToastKind) {

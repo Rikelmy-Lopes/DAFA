@@ -29,9 +29,42 @@ impl Command for CancelDownload {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::application::commands::test_support::fixture;
+    use crate::application::commands::start_download::StartDownload;
+    use crate::application::commands::test_support::{fixture, fixture_with, Gate, GateTransport};
+    use crate::application::config::Config;
     use crate::domain::download::DownloadState;
     use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::thread;
+
+    #[test]
+    fn cancels_a_running_download_and_discards_the_partial_file() {
+        let gate = Arc::new(Gate::default());
+        let test = fixture_with(Arc::new(GateTransport(gate.clone())), Config::default());
+        let id = test
+            .service
+            .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
+            .expect("queued");
+        let context = test.context();
+        let worker_id = id.clone();
+        let worker = thread::spawn(move || StartDownload::new(worker_id).execute(&context));
+        gate.wait_entered(1);
+        CancelDownload::new(id)
+            .execute(&test.context())
+            .expect("cancel");
+        gate.release();
+        worker.join().expect("join").expect("start");
+
+        let download = &test.service.list_downloads().expect("list")[0];
+        assert_eq!(download.state(), DownloadState::Cancelled);
+        assert!(test
+            .storage
+            .discarded
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|path| path.as_path() == download.destination()));
+    }
 
     #[test]
     fn cancels_a_queued_download() {

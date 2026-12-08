@@ -15,9 +15,6 @@ dafa-core = { path = "../core" }
 eframe.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tracing.workspace = true
-url.workspace = true
 wry.workspace = true
 
-[dev-dependencies]
-tempfile = "3.14"
+

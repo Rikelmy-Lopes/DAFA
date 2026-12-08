@@ -10,7 +10,7 @@ Written in Rust with [eframe](https://github.com/emilk/egui) / [egui](https://gi
 
 - Embedded browser (webview) to find and capture downloads.
 - Download queue with pause, resume, retry, cancel and remove.
-- Segmented (multi-connection) transfers with resume support.
+- Resumable transfers with pause, resume and cancellation.
 - Command Pattern action layer.
 - JSON configuration and rotating log files.
 

@@ -29,9 +29,15 @@ impl Command for StartDownload {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::application::commands::test_support::fixture;
+    use crate::application::commands::test_support::{
+        fixture, fixture_with, FailingTransport, GatedTransport,
+    };
+    use crate::application::config::Config;
+    use crate::application::errors::ApplicationError;
+    use crate::application::events::DomainEvent;
     use crate::domain::download::DownloadState;
     use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Barrier};
 
     #[test]
     fn completes_a_transfer() {
@@ -65,6 +71,64 @@ mod tests {
             .expect("first");
 
         assert!(StartDownload::new(second).execute(&test.context()).is_ok());
+    }
+
+    #[test]
+    fn rejects_a_start_when_the_concurrency_limit_is_reached() {
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let transport = Arc::new(GatedTransport::new(entered.clone(), release.clone()));
+        let test = fixture_with(
+            transport,
+            Config {
+                max_concurrent_downloads: 1,
+                ..Config::default()
+            },
+        );
+        let first = test
+            .service
+            .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
+            .expect("first");
+        let second = test
+            .service
+            .queue_download("https://example.test/b.bin", PathBuf::from("b.bin"))
+            .expect("second");
+        let context = test.context();
+        let worker = std::thread::spawn(move || {
+            StartDownload::new(first).execute(&context).expect("first");
+        });
+
+        entered.wait();
+        let result = StartDownload::new(second).execute(&test.context());
+
+        assert!(matches!(
+            result,
+            Err(ApplicationError::ConcurrencyLimitReached)
+        ));
+        release.wait();
+        worker.join().expect("join");
+    }
+
+    #[test]
+    fn marks_a_failed_transfer_and_preserves_the_error() {
+        let test = fixture_with(Arc::new(FailingTransport), Config::default());
+        let id = test
+            .service
+            .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
+            .expect("queued");
+
+        StartDownload::new(id.clone())
+            .execute(&test.context())
+            .expect("start");
+
+        let download = &test.service.list_downloads().expect("list")[0];
+        assert_eq!(download.state(), DownloadState::Failed);
+        assert_eq!(download.last_error(), Some("server returned status 404"));
+        assert!(test.drain().iter().any(|event| matches!(
+            event,
+            DomainEvent::DownloadFailed { id: failed, message }
+                if failed == &id && message == "server returned status 404"
+        )));
     }
 
     #[test]

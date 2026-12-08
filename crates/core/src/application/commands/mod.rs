@@ -36,8 +36,10 @@ pub trait Command: Send + Sync {
 pub(crate) mod test_support {
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
-    use std::sync::mpsc::{self, Receiver};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{
+        mpsc::{self, Receiver},
+        Arc, Barrier, Condvar, Mutex,
+    };
     use std::time::SystemTime;
 
     use crate::application::config::Config;
@@ -59,13 +61,16 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn fixture() -> Fixture {
+        fixture_with(Arc::new(FakeTransport), Config::default())
+    }
+
+    pub(crate) fn fixture_with(transport: Arc<dyn DownloadTransport>, config: Config) -> Fixture {
         let (sender, receiver) = mpsc::channel();
-        let config = Config::default();
         let storage = Arc::new(MemoryStorage::default());
         let service = Arc::new(
             DownloadService::new(
                 ServicePorts {
-                    transport: Arc::new(FakeTransport),
+                    transport,
                     storage: storage.clone(),
                     clock: Arc::new(FixedClock),
                     ids: Arc::new(SequentialIds::default()),
@@ -108,6 +113,106 @@ pub(crate) mod test_support {
                 total: Some(10),
                 extension: Some("jpg".to_owned()),
             })
+        }
+    }
+
+    pub(crate) struct GatedTransport {
+        pub(crate) entered: Arc<Barrier>,
+        pub(crate) release: Arc<Barrier>,
+    }
+
+    impl GatedTransport {
+        pub(crate) fn new(entered: Arc<Barrier>, release: Arc<Barrier>) -> Self {
+            Self { entered, release }
+        }
+    }
+
+    impl DownloadTransport for GatedTransport {
+        fn download(
+            &self,
+            _request: &TransferRequest,
+            on_progress: &mut dyn FnMut(u64, Option<u64>),
+            cancelled: &dyn Fn() -> bool,
+        ) -> Result<TransferOutcome, TransportError> {
+            self.entered.wait();
+            self.release.wait();
+            if cancelled() {
+                return Err(TransportError::Cancelled);
+            }
+            on_progress(10, Some(10));
+            Ok(TransferOutcome {
+                downloaded: 10,
+                total: Some(10),
+                extension: Some("jpg".to_owned()),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    pub(crate) struct Gate {
+        entered: Mutex<usize>,
+        arrived: Condvar,
+        release: Mutex<bool>,
+    }
+
+    impl Gate {
+        pub(crate) fn wait(&self) {
+            {
+                let mut entered = self.entered.lock().expect("lock");
+                *entered += 1;
+                self.arrived.notify_all();
+            }
+            let mut released = self.release.lock().expect("lock");
+            while !*released {
+                released = self.arrived.wait(released).expect("lock");
+            }
+        }
+
+        pub(crate) fn wait_entered(&self, count: usize) {
+            let mut entered = self.entered.lock().expect("lock");
+            while *entered < count {
+                entered = self.arrived.wait(entered).expect("lock");
+            }
+        }
+
+        pub(crate) fn release(&self) {
+            *self.release.lock().expect("lock") = true;
+            self.arrived.notify_all();
+        }
+    }
+
+    pub(crate) struct GateTransport(pub(crate) Arc<Gate>);
+
+    impl DownloadTransport for GateTransport {
+        fn download(
+            &self,
+            _request: &TransferRequest,
+            on_progress: &mut dyn FnMut(u64, Option<u64>),
+            cancelled: &dyn Fn() -> bool,
+        ) -> Result<TransferOutcome, TransportError> {
+            self.0.wait();
+            if cancelled() {
+                return Err(TransportError::Cancelled);
+            }
+            on_progress(10, Some(10));
+            Ok(TransferOutcome {
+                downloaded: 10,
+                total: Some(10),
+                extension: Some("jpg".to_owned()),
+            })
+        }
+    }
+
+    pub(crate) struct FailingTransport;
+
+    impl DownloadTransport for FailingTransport {
+        fn download(
+            &self,
+            _request: &TransferRequest,
+            _on_progress: &mut dyn FnMut(u64, Option<u64>),
+            _cancelled: &dyn Fn() -> bool,
+        ) -> Result<TransferOutcome, TransportError> {
+            Err(TransportError::HttpStatus(404))
         }
     }
 

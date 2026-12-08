@@ -39,7 +39,7 @@ Inside `core`, the layers are modules:
 
 | Layer | Responsibility |
 |-------|----------------|
-| `domain` | Entities, value objects, errors, port traits and pure rules |
+| `domain` | Entities, value objects, errors and pure rules |
 | `application` | Commands, queries, use cases and domain events |
 | `infrastructure` | Adapters for config, logging, i18n, HTTP transport and filesystem |
 
@@ -80,7 +80,6 @@ Reads use queries; writes use commands. The webview is a GUI adapter, not a core
 |---------|----------------|
 | `Download` | Identity, source URL, destination, state, progress and last error |
 | `DownloadState` | `Queued`, `Running`, `Paused`, `Completed`, `Failed`, `Cancelled` |
-| `Segment` | Index, byte range and progress for a segmented transfer |
 | `Queue` | Ordering, concurrency limits and membership operations |
 
 The queue owns ordering and concurrency. A download owns its state and progress. A link captured from the webview becomes a download request; it is not a separate long-lived domain entity.
@@ -134,7 +133,7 @@ Initial config schema:
 | `webview_enabled` | boolean | `true` | Embedded browser visibility |
 | `log_level` | `error` \| `warn` \| `info` \| `debug` \| `trace` | `info` | Minimum log level |
 
-The config adapter owns defaults, validation and migration. A missing file is created with defaults. A malformed file falls back to defaults, logs a warning and informs the user. An invalid known field falls back to that field's default; unknown fields are ignored. Unsupported versions are logged and fall back to defaults. Saves are atomic: write a temporary file in the same directory, flush it, then rename it into place. The log level is read once before the logger starts.
+The config adapter owns defaults, validation and migration. A missing file is created with defaults. A malformed file falls back to defaults, logs a warning and informs the user. An invalid known field falls back to that field's default; unknown fields are ignored. Unsupported versions are logged and fall back to defaults. Saves are atomic: write a temporary file in the same directory, flush it, then rename it into place. The initial log level is read from configuration before the logger starts; later changes update the running logger.
 
 The transport may reduce `segment_count` when the server does not support ranges. Effective concurrency is the smaller of the configured download limit and available segment workers.
 

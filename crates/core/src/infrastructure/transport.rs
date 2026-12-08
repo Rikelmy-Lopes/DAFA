@@ -78,7 +78,7 @@ impl DownloadTransport for HttpTransport {
         let mut response = builder
             .send()
             .map_err(|error| TransportError::Network(error.to_string()))?;
-        let mut status = response.status();
+        let status = response.status();
         if status == StatusCode::RANGE_NOT_SATISFIABLE && existing > 0 {
             self.storage
                 .reset(&request.destination)
@@ -100,7 +100,7 @@ impl DownloadTransport for HttpTransport {
             0
         };
 
-        let total = response_total(&response, offset);
+        let total = response_total(response.headers(), offset);
         let mut extension = response
             .headers()
             .get(CONTENT_TYPE)
@@ -134,8 +134,7 @@ impl DownloadTransport for HttpTransport {
         }
         writer.finish().map_err(transport_storage)?;
         on_progress(offset, total);
-        status = response.status();
-        if status == StatusCode::PARTIAL_CONTENT || status.is_success() {
+        if status.is_success() {
             self.storage
                 .finalize(&request.destination)
                 .map_err(transport_storage)?;
@@ -154,22 +153,19 @@ fn transport_storage(error: crate::application::ports::StorageError) -> Transpor
     TransportError::Network(error.to_string())
 }
 
-fn response_total(response: &reqwest::blocking::Response, offset: u64) -> Option<u64> {
-    if let Some(value) = response
-        .headers()
+fn response_total(headers: &reqwest::header::HeaderMap, offset: u64) -> Option<u64> {
+    if let Some(value) = headers
         .get(CONTENT_RANGE)
         .and_then(|value| value.to_str().ok())
         .and_then(parse_content_range_total)
     {
         return Some(value);
     }
-    let length = response
-        .headers()
+    let length = headers
         .get(CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok())?;
-    let ranges = response
-        .headers()
+    let ranges = headers
         .get(ACCEPT_RANGES)
         .and_then(|value| value.to_str().ok())
         .map(|value| value.contains("bytes"))
@@ -204,5 +200,45 @@ mod tests {
         assert!(throttle.ready(start));
         assert!(!throttle.ready(start + Duration::from_millis(50)));
         assert!(throttle.ready(start + Duration::from_millis(100)));
+    }
+
+    fn headers(entries: &[(&str, &str)]) -> reqwest::header::HeaderMap {
+        let mut map = reqwest::header::HeaderMap::new();
+        for (name, value) in entries {
+            map.insert(
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()).expect("header name"),
+                reqwest::header::HeaderValue::from_str(value).expect("header value"),
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn content_range_total_wins_over_content_length() {
+        let headers = headers(&[
+            ("content-range", "bytes 100-199/1000"),
+            ("content-length", "100"),
+        ]);
+
+        assert_eq!(response_total(&headers, 100), Some(1000));
+    }
+
+    #[test]
+    fn content_length_with_accept_ranges_adds_the_offset() {
+        let headers = headers(&[("content-length", "900"), ("accept-ranges", "bytes")]);
+
+        assert_eq!(response_total(&headers, 100), Some(1000));
+    }
+
+    #[test]
+    fn content_length_without_accept_ranges_ignores_the_offset() {
+        let headers = headers(&[("content-length", "900")]);
+
+        assert_eq!(response_total(&headers, 100), Some(900));
+    }
+
+    #[test]
+    fn missing_size_headers_have_no_total() {
+        assert_eq!(response_total(&headers(&[]), 0), None);
     }
 }

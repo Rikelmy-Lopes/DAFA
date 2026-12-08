@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
+use dafa_core::sanitize_file_name;
+
 /// Everything the confirmation dialog needs before a download is queued.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadPrompt {
@@ -55,28 +57,5 @@ impl DownloadPrompt {
     /// Replaces the full destination path.
     pub fn set_destination(&mut self, value: &str) {
         self.set_destination_path(PathBuf::from(value));
-    }
-}
-
-/// Replaces characters that are invalid in a file name.
-pub fn sanitize_file_name(value: &str) -> String {
-    let mut name: String = value
-        .chars()
-        .map(|character| {
-            if matches!(
-                character,
-                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
-            ) {
-                '_'
-            } else {
-                character
-            }
-        })
-        .collect();
-    name = name.trim().trim_matches('.').to_owned();
-    if name.is_empty() {
-        "download".to_owned()
-    } else {
-        name
     }
 }

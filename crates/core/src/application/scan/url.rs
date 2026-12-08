@@ -13,10 +13,11 @@ pub fn normalize_url(value: &str) -> Option<String> {
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    for scheme in ["http://", "https://"] {
-        if lower.starts_with(scheme) {
-            return Some(trimmed.to_owned());
-        }
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Some(trimmed.to_owned());
+    }
+    if has_scheme_separator(trimmed) {
+        return Some(trimmed.to_owned());
     }
     for (prefix, scheme) in [("http:", "http"), ("https:", "https")] {
         if lower.starts_with(prefix) {
@@ -40,6 +41,20 @@ pub fn normalize_url(value: &str) -> Option<String> {
     let host = trimmed.split('/').next().unwrap_or(trimmed);
     let scheme = if is_local_host(host) { "http" } else { "https" };
     Some(format!("{scheme}://{trimmed}"))
+}
+
+/// Returns true when the value starts with an absolute `scheme://` URL.
+fn has_scheme_separator(value: &str) -> bool {
+    let Some((scheme, _)) = value.split_once("://") else {
+        return false;
+    };
+    let mut characters = scheme.chars();
+    match characters.next() {
+        Some(first) if first.is_ascii_alphabetic() => {}
+        _ => return false,
+    }
+    characters
+        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.'))
 }
 
 fn is_local_host(host: &str) -> bool {
@@ -209,6 +224,22 @@ mod tests {
     #[test]
     fn non_web_schemes_are_kept() {
         assert_eq!(normalize_url("about:blank"), Some("about:blank".to_owned()));
+    }
+
+    #[test]
+    fn unknown_absolute_schemes_are_kept() {
+        assert_eq!(
+            normalize_url("ftp://example.test/file.bin"),
+            Some("ftp://example.test/file.bin".to_owned())
+        );
+        assert_eq!(
+            normalize_url("ws://example.test/socket"),
+            Some("ws://example.test/socket".to_owned())
+        );
+        assert_eq!(
+            normalize_url("chrome://settings"),
+            Some("chrome://settings".to_owned())
+        );
     }
 
     #[test]

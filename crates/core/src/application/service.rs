@@ -46,6 +46,21 @@ struct Inner {
     events: Sender<DomainEvent>,
 }
 
+fn ensure_capacity(state: &ServiceState, id: &DownloadId) -> Result<(), ApplicationError> {
+    if !state.downloads.contains_key(id) {
+        return Err(ApplicationError::DownloadNotFound);
+    }
+    let active = state
+        .downloads
+        .values()
+        .filter(|download| download.state() == DownloadState::Running)
+        .count();
+    if active >= state.queue.max_concurrent() {
+        return Err(ApplicationError::ConcurrencyLimitReached);
+    }
+    Ok(())
+}
+
 /// Application use cases for the download queue.
 #[derive(Clone)]
 pub struct DownloadService {
@@ -177,15 +192,7 @@ impl DownloadService {
         let now = self.now();
         {
             let mut state = self.state()?;
-            let limit = state.queue.max_concurrent();
-            let active = state
-                .downloads
-                .values()
-                .filter(|download| download.state() == DownloadState::Running)
-                .count();
-            if active >= limit {
-                return Err(ApplicationError::ConcurrencyLimitReached);
-            }
+            ensure_capacity(&state, id)?;
             let download = state
                 .downloads
                 .get_mut(id)
@@ -200,8 +207,21 @@ impl DownloadService {
 
     /// Pauses a running download.
     pub fn pause(&self, id: &DownloadId) -> Result<(), ApplicationError> {
-        self.cancel_flag(id)?.store(true, Ordering::SeqCst);
         let now = self.now();
+        {
+            // Validate the transition before installing the cancellation flag, so a
+            // queued download reports InvalidTransition instead of NotFound.
+            let mut state = self.state()?;
+            let download = state
+                .downloads
+                .get_mut(id)
+                .ok_or(ApplicationError::DownloadNotFound)?;
+            if download.state() != DownloadState::Running {
+                download.pause()?;
+            }
+        }
+        let flag = self.cancel_flag(id)?;
+        flag.store(true, Ordering::SeqCst);
         let mut state = self.state()?;
         let download = state
             .downloads
@@ -209,7 +229,6 @@ impl DownloadService {
             .ok_or(ApplicationError::DownloadNotFound)?;
         download.pause()?;
         download.stop_timing(now);
-        drop(state);
         self.emit(DomainEvent::DownloadPaused { id: id.clone() });
         Ok(())
     }
@@ -220,6 +239,7 @@ impl DownloadService {
         let now = self.now();
         {
             let mut state = self.state()?;
+            ensure_capacity(&state, id)?;
             let download = state
                 .downloads
                 .get_mut(id)

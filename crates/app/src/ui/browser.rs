@@ -4,7 +4,7 @@ use dafa_core::shorten_url;
 use eframe::egui::{self, RichText};
 
 use crate::theme::Theme;
-use crate::ui::common::heading;
+use crate::ui::common::{heading, paint_backdrop};
 use crate::viewmodel::ViewModel;
 
 /// Renders the browser controls and returns the rectangle reserved for the webview.
@@ -74,15 +74,6 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) -> Opt
     }
 
     (rect.height() > theme.spacing.xl).then_some(rect)
-}
-
-fn paint_backdrop(ui: &mut egui::Ui, rect: egui::Rect, theme: &Theme) {
-    let painter = ui.painter();
-    painter.rect_filled(
-        rect,
-        egui::CornerRadius::same(theme.shape.corner),
-        theme.palette.surface,
-    );
 }
 
 fn empty_panel(ui: &mut egui::Ui, message: &str, theme: &Theme) {
