@@ -87,6 +87,25 @@ mod tests {
     }
 
     #[test]
+    fn completed_transfer_keeps_a_confirmed_extension() {
+        let test = fixture();
+        let id = test
+            .service
+            .queue_download("https://example.test/archive", PathBuf::from("archive.rar"))
+            .expect("queued");
+
+        StartDownload::new(id)
+            .execute(&test.context())
+            .expect("execute");
+
+        let downloads = test.service.list_downloads().expect("list");
+        assert_eq!(
+            downloads[0].destination(),
+            std::path::Path::new("archive.rar")
+        );
+    }
+
+    #[test]
     fn extension_correction_avoids_a_tracked_destination() {
         let test = fixture();
         let first = test

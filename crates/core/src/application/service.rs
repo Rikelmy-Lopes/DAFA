@@ -15,6 +15,7 @@ use crate::application::events::DomainEvent;
 use crate::application::ports::{
     Clock, DownloadStorage, DownloadTransport, IdGenerator, Logger, TransferRequest,
 };
+use crate::application::scan::downloads::type_for_extension;
 use crate::domain::download::{Download, DownloadId, DownloadState};
 use crate::domain::queue::Queue;
 
@@ -542,14 +543,16 @@ pub fn prefers_dark(theme: ThemePreference, system_dark: bool) -> bool {
     }
 }
 
-/// Returns the destination with a corrected extension, or `None` when it already matches.
+/// Returns the destination with a corrected extension, or `None` when it has a known one.
+///
+/// A known extension is never replaced: the name the user confirmed wins over the
+/// detected type, which may be wrong for a generic server response.
 fn corrected_path(destination: &std::path::Path, extension: Option<&str>) -> Option<PathBuf> {
     let extension = extension?;
-    let current = destination
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default();
-    if current.eq_ignore_ascii_case(extension) {
+    let Some(current) = destination.extension().and_then(|value| value.to_str()) else {
+        return Some(destination.with_extension(extension));
+    };
+    if type_for_extension(&current.to_ascii_lowercase()).is_some() {
         return None;
     }
     Some(destination.with_extension(extension))
@@ -588,6 +591,20 @@ mod tests {
             corrected_path(&path, Some("jpg")),
             Some(PathBuf::from("image.jpg"))
         );
+    }
+
+    #[test]
+    fn known_extension_is_never_replaced() {
+        let path = PathBuf::from("archive.rar");
+
+        assert_eq!(corrected_path(&path, Some("bmp")), None);
+    }
+
+    #[test]
+    fn known_extension_of_any_case_is_never_replaced() {
+        let path = PathBuf::from("archive.RAR");
+
+        assert_eq!(corrected_path(&path, Some("bmp")), None);
     }
 
     #[test]
