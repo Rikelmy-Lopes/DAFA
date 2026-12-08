@@ -11,9 +11,11 @@ Interface principles for the egui front end. Every screen in the app crate follo
 
 ## Screens
 
-- **Browser** — navigation controls, URL input and link capture for the download queue.
+- **Browser** — icon navigation controls, a URL field that fills the toolbar, and link capture for the download queue.
 - **Downloads** — the queue, each download's state and the actions available on it.
 - **Settings** — user preferences, with save as the only primary action.
+
+The top tab already names the screen; a screen never repeats its own title as a heading.
 
 Each screen owns one purpose and does not embed another screen's business rules.
 

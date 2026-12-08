@@ -4,14 +4,11 @@ use dafa_core::{format_elapsed, format_progress_with_unknown, Download, Download
 use eframe::egui::{self, RichText};
 
 use crate::theme::Theme;
-use crate::ui::common::{heading, primary_button, state_color, state_key};
+use crate::ui::common::{primary_button, state_color, state_key};
 use crate::viewmodel::{file_name, DownloadAction, Screen, ViewModel};
 
 /// Renders the download queue.
 pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
-    heading(ui, &view_model.t("downloads.title"), theme);
-    ui.add_space(theme.spacing.sm);
-
     if view_model.downloads().is_empty() {
         show_empty(ui, view_model, theme);
         return;

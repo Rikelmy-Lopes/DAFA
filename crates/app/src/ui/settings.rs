@@ -4,12 +4,11 @@ use dafa_core::{LogLevel, ThemePreference};
 use eframe::egui::{self, RichText};
 
 use crate::theme::Theme;
-use crate::ui::common::{heading, primary_button};
+use crate::ui::common::primary_button;
 use crate::viewmodel::ViewModel;
 
 /// Renders the settings form.
 pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
-    heading(ui, &view_model.t("settings.title"), theme);
     ui.add_space(theme.spacing.md);
 
     let language = view_model.t("settings.language");

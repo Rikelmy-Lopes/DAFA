@@ -4,55 +4,48 @@ use dafa_core::shorten_url;
 use eframe::egui::{self, RichText};
 
 use crate::theme::Theme;
-use crate::ui::common::{heading, paint_backdrop};
+use crate::ui::common::{paint_backdrop, toolbar_button, ToolbarIcon};
 use crate::viewmodel::ViewModel;
 
 /// Renders the browser controls and returns the rectangle reserved for the webview.
 pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) -> Option<egui::Rect> {
-    heading(ui, &view_model.t("browser.title"), theme);
-    ui.add_space(theme.spacing.sm);
-    ui.label(RichText::new(view_model.t("browser.capture_hint")).color(theme.palette.muted));
-    ui.add_space(theme.spacing.sm);
-
-    let go = view_model.t("browser.go");
     let back = view_model.t("browser.back");
     let forward = view_model.t("browser.forward");
     let reload = view_model.t("browser.reload");
     let scan_results = view_model.t("browser.scan_results");
-    let url_label = view_model.t("browser.url.label");
     let placeholder = view_model.t("browser.url.placeholder");
 
     ui.horizontal(|ui| {
-        if ui.button(back).clicked() {
+        if toolbar_button(ui, ToolbarIcon::Back, &back, theme).clicked() {
             view_model.go_back();
         }
-        if ui.button(forward).clicked() {
+        if toolbar_button(ui, ToolbarIcon::Forward, &forward, theme).clicked() {
             view_model.go_forward();
         }
-        if ui.button(reload).clicked() {
+        if toolbar_button(ui, ToolbarIcon::Reload, &reload, theme).clicked() {
             view_model.reload();
         }
         ui.add_space(theme.spacing.xs);
-        ui.label(url_label);
-        let field = egui::TextEdit::singleline(view_model.browser_input_mut())
-            .hint_text(placeholder)
-            .desired_width(ui.available_width() - 220.0);
-        let response = ui.add(field);
-        if response.gained_focus() || response.clicked() {
-            view_model.focus_parent();
-        }
-        if ui.button(go).clicked()
-            || (response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
-        {
-            view_model.navigate();
-        }
-        let count = view_model.scan_results().len();
-        if ui.button(format!("{scan_results} ({count})")).clicked() {
-            view_model.toggle_scan_modal();
-        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let count = view_model.scan_results().len();
+            if ui.button(format!("{scan_results} ({count})")).clicked() {
+                view_model.toggle_scan_modal();
+            }
+            let field = egui::TextEdit::singleline(view_model.browser_input_mut())
+                .hint_text(placeholder)
+                .desired_width(ui.available_width());
+            let response = ui.add(field);
+            if response.gained_focus() || response.clicked() {
+                view_model.focus_parent();
+            }
+            if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                view_model.navigate();
+            }
+        });
     });
 
     ui.add_space(theme.spacing.sm);
+    ui.label(RichText::new(view_model.t("browser.capture_hint")).color(theme.palette.muted));
 
     if !view_model.current_config().webview_enabled {
         empty_panel(ui, &view_model.t("browser.webview_disabled"), theme);
