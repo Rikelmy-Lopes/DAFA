@@ -20,10 +20,13 @@ Each screen owns one purpose and does not embed another screen's business rules.
 ## Embedded browser
 
 - **Any URL loads.** The embedded webview navigates to any URL the user enters. No allowlist blocks navigation.
-- **Capture follows page load.** When navigation finishes, the app scans the loaded page for file links and offers them to the download queue.
+- **Capture follows page load.** When navigation finishes, the app scans the whole loaded page, for file links and offers them to the download queue.
 - **Images first.** The scan detects image files only. Wider file types arrive later as a documented extension, not as behaviour the browser screen assumes.
+- **Results live behind one button.** The browser shows a single scan-results button. Clicking it opens a modal that lists every image found, with a download button beside each entry.
 
 Scan results are proposals, never automatic downloads. The user chooses which links to queue.
+
+The modal keeps long links out of the way: each URL is shortened in the middle and never wraps, so the list stays readable. The full URL appears in a tooltip and is used verbatim when the user downloads.
 
 ## Visual language
 
