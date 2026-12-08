@@ -42,6 +42,7 @@ impl BrowserWebView {
     ) -> Result<Self, String> {
         let ipc_messages = messages.clone();
         let navigation_messages = messages.clone();
+        let download_messages = messages.clone();
         let bounds = bounds(rect, scale);
         let builder = WebViewBuilder::new()
             .with_url(initial_url)
@@ -72,6 +73,10 @@ impl BrowserWebView {
                     return false;
                 }
                 true
+            })
+            .with_download_started_handler(move |url, _destination| {
+                let _ = download_messages.send(BrowserMessage::DownloadRequested(url));
+                false
             })
             .with_on_page_load_handler(move |event, url| {
                 if matches!(event, PageLoadEvent::Finished) {

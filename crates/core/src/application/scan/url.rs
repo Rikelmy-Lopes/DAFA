@@ -1,5 +1,6 @@
 //! Address and display helpers shared by the browser UI.
 
+use percent_encoding::percent_decode_str;
 use url::Url;
 
 /// Accepts a bare host such as `google.com` by adding the default scheme.
@@ -50,6 +51,9 @@ fn is_local_host(host: &str) -> bool {
 }
 
 /// Returns a safe file name suggested by the URL path.
+///
+/// The last segment is percent-decoded, then reduced to its final path
+/// component so encoded separators such as `%2F` keep the real file name.
 pub fn suggest_file_name(value: &str) -> String {
     let Ok(url) = Url::parse(value) else {
         return "download".to_owned();
@@ -57,10 +61,16 @@ pub fn suggest_file_name(value: &str) -> String {
     let Some(segment) = last_path_segment(&url) else {
         return "download".to_owned();
     };
-    if segment == "." || segment == ".." {
+    let decoded = percent_decode_str(segment).decode_utf8_lossy();
+    let name = decoded
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    if name.is_empty() || name == "." || name == ".." {
         return "download".to_owned();
     }
-    segment.to_owned()
+    name.to_owned()
 }
 
 /// Shortens a URL in the middle without changing its identity.
@@ -117,6 +127,32 @@ mod tests {
     fn suggested_file_name_has_a_fallback() {
         assert_eq!(suggest_file_name("https://example.test/"), "download");
         assert_eq!(suggest_file_name("not a url"), "download");
+    }
+
+    #[test]
+    fn encoded_separators_keep_the_final_file_name() {
+        assert_eq!(
+            suggest_file_name(
+                "https://example.test/files/C:%2FUsers%2FSI30%2FCoding%2FDB%2Fsigp_belooriente.sql"
+            ),
+            "sigp_belooriente.sql"
+        );
+    }
+
+    #[test]
+    fn encoded_spaces_are_decoded_in_the_file_name() {
+        assert_eq!(
+            suggest_file_name("https://example.test/files/my%20report.pdf"),
+            "my report.pdf"
+        );
+    }
+
+    #[test]
+    fn encoded_backslashes_are_treated_as_separators() {
+        assert_eq!(
+            suggest_file_name("https://example.test/files/C:%5CUsers%5CSI30%5Cnotes.txt"),
+            "notes.txt"
+        );
     }
 
     #[test]

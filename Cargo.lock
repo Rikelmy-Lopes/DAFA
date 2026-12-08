@@ -911,6 +911,7 @@ name = "dafa-core"
 version = "0.1.0"
 dependencies = [
  "dirs 6.0.0",
+ "percent-encoding",
  "reqwest",
  "serde",
  "serde_json",

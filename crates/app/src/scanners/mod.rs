@@ -70,22 +70,40 @@ const CONTRACT: &str = r#"
       window.__dafaScan(null);
     }, 250);
   }, { passive: true });
-  var filePattern = /\.(zip|rar|7z|tar|gz|tgz|bz2|xz|zst|iso|cab|pdf|docx?|xlsx?|pptx?|csv|epub|rtf|odt|ods|odp|mp4|mkv|webm|avi|mov|wmv|flv|m4v|mpg|mpeg|ts|3gp|mp3|wav|flac|aac|ogg|m4a|opus|wma|aiff|jpe?g|png|gif|webp|bmp|svg|avif|ico)(\?|#|$)/i;
+  var filePattern = /\.(zip|rar|7z|tar|gz|tgz|bz2|xz|zst|iso|cab|pdf|docx?|xlsx?|pptx?|csv|epub|rtf|odt|ods|odp|sql|mp4|mkv|webm|avi|mov|wmv|flv|m4v|mpg|mpeg|ts|3gp|mp3|wav|flac|aac|ogg|m4a|opus|wma|aiff|jpe?g|png|gif|webp|bmp|svg|avif|ico)(\?|#|$)/i;
+  var fileRoutePattern = /^\/files(?:\/|$)/i;
+  function resolveLink(value) {
+    try {
+      var resolved = new URL(value, document.baseURI);
+      return /^https?:$/i.test(resolved.protocol) ? resolved : null;
+    } catch (error) {
+      return null;
+    }
+  }
+  function isFileLink(resolved) {
+    var path = resolved.pathname;
+    try {
+      path = decodeURIComponent(path);
+    } catch (error) {
+      // Keep the encoded path when it is malformed.
+    }
+    return fileRoutePattern.test(path) || filePattern.test(resolved.href);
+  }
   document.addEventListener('click', function (event) {
     var anchor = event.target && event.target.closest ? event.target.closest('a[href]') : null;
     if (!anchor) {
       return;
     }
-    var url = anchor.href;
-    if (!/^https?:/i.test(url)) {
+    var resolved = resolveLink(anchor.getAttribute('href'));
+    if (!resolved) {
       return;
     }
-    if (!anchor.hasAttribute('download') && !filePattern.test(url)) {
+    if (!anchor.hasAttribute('download') && !isFileLink(resolved)) {
       return;
     }
     event.preventDefault();
     event.stopPropagation();
-    window.ipc.postMessage(JSON.stringify({ url: url }));
+    window.ipc.postMessage(JSON.stringify({ url: resolved.href }));
   }, true);
 })();
 "#;
