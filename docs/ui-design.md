@@ -17,6 +17,14 @@ Interface principles for the egui front end. Every screen in the app crate follo
 
 Each screen owns one purpose and does not embed another screen's business rules.
 
+## Embedded browser
+
+- **Any URL loads.** The embedded webview navigates to any URL the user enters. No allowlist blocks navigation.
+- **Capture follows page load.** When navigation finishes, the app scans the loaded page for file links and offers them to the download queue.
+- **Images first.** The scan detects image files only. Wider file types arrive later as a documented extension, not as behaviour the browser screen assumes.
+
+Scan results are proposals, never automatic downloads. The user chooses which links to queue.
+
 ## Visual language
 
 - **Semantic colours only.** Screens consume named roles from the theme (`accent`, `success`, `warning`, `danger`, `surface`, `text`). No screen defines a colour, and no palette value appears in widget code.

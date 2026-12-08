@@ -41,6 +41,7 @@ cargo test
 10. **The UI never blocks.** Downloads, filesystem work, locale loading and webview work run in background tasks. The egui loop only polls results and repaints.
 11. **Windows and Linux are both supported.** Use platform-neutral APIs; hide OS differences behind an adapter. Test both targets.
 12. **Do not edit generated output, `target/`, or lockfile by hand.**
+13. **GUI testing belongs to the user.** Never test the GUI manually: do not launch the executable, click through the window, or take screenshots. The user performs all GUI verification; agents verify only through the automated checks above.
 
 ## Conventions
 
