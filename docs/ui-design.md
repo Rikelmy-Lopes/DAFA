@@ -28,9 +28,28 @@ Scan results are proposals, never automatic downloads. The user chooses which li
 ## Visual language
 
 - **Semantic colours only.** Screens consume named roles from the theme (`accent`, `success`, `warning`, `danger`, `surface`, `text`). No screen defines a colour, and no palette value appears in widget code.
-- **Light and dark palettes.** The theme module provides both and follows the system preference by default.
+- **Light and dark palettes.** The theme module provides both and follows the system preference by default. Both themes carry the same roles, so a screen never branches on light or dark.
+- **One source for design tokens.** The theme module is the only place that defines colours, sizes, spacing, typography, corner radii and borders. Every screen and widget consumes these named tokens; no literal visual value appears anywhere else.
+- **Change once, apply everywhere.** Editing a token updates every screen that uses it. No screen keeps a private copy of a colour, size or spacing value.
 - **Theme-owned scales.** Spacing, typography, corners and borders come from named theme scales. Widgets do not hardcode visual values.
+- **Modern appearance.** The interface looks current: flat surfaces, restrained depth and a clean type hierarchy. No widget falls back to default egui styling.
+- **Aligned components.** Widgets align to the theme grid, share consistent edges and gaps, and line up along common rows and columns. No screen ships with misaligned or drifting controls.
 - **Consistent icons.** Every icon has a tooltip built from the catalog.
+
+### Palettes
+
+| Role | Light | Dark | Used for |
+|------|-------|------|----------|
+| `accent` | `#2563EB` | `#60A5FA` | Primary action, focus ring, selection |
+| `success` | `#15803D` | `#4ADE80` | Completed downloads, positive status |
+| `warning` | `#B45309` | `#FBBF24` | Paused, degraded state |
+| `danger` | `#B91C1C` | `#F87171` | Failed downloads, destructive actions |
+| `surface` | `#FFFFFF` | `#1E1E22` | Panels, rows, inputs |
+| `text` | `#111827` | `#F3F4F6` | Primary text |
+
+The window background is `#F5F6F8` in light and `#141416` in dark; muted text is `#6B7280` in light and `#A1A1AA` in dark; borders and dividers are `#D1D5DB` in light and `#3F3F46` in dark. These values live in the theme module only.
+
+Theme selection uses the configured `theme` value (`system`, `light` or `dark`), follows the system preference while set to `system`, and switches live without a restart.
 
 ## States
 
