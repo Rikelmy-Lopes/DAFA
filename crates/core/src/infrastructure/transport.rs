@@ -13,7 +13,7 @@ use crate::application::ports::{
 };
 
 const CHUNK_SIZE: usize = 256 * 1024;
-const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Limits how often transfer progress is reported.
 struct ProgressThrottle {
