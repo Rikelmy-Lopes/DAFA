@@ -2,5 +2,6 @@
 
 pub mod browser;
 pub mod common;
+pub mod download_dialog;
 pub mod downloads;
 pub mod settings;

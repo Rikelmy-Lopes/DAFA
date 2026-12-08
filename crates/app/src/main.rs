@@ -1,6 +1,7 @@
 //! Desktop entry point and composition root.
 
 mod app;
+mod download_prompt;
 mod scanners;
 mod theme;
 mod ui;

@@ -25,8 +25,8 @@ pub use application::ports::{
     TransferOutcome, TransferRequest, TranslationProvider, TransportError,
 };
 pub use application::scan::{
-    is_image_url, normalize_url, propose_files, shorten_url, suggest_file_name, DiscoveredFile,
-    FileLink, FileScanner, FileType, ScanFilter,
+    download_type, is_download_url, is_image_url, normalize_url, propose_files, shorten_url,
+    suggest_file_name, DiscoveredFile, FileLink, FileScanner, FileType, ScanFilter,
 };
 pub use application::service::{prefers_dark, DownloadService, ServicePorts};
 pub use application::settings::SettingsService;

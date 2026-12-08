@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{reload, EnvFilter, Registry};
 
 use crate::application::config::LogLevel;
 use crate::application::ports::Logger;
@@ -27,11 +27,24 @@ pub enum LogError {
     /// The log directory could not be created.
     #[error("cannot create log directory: {0}")]
     Directory(String),
+    /// The live filter could not be replaced.
+    #[error("log filter could not be updated")]
+    Reload,
 }
 
-/// Keeps the background writer alive for the application lifetime.
+/// Keeps the background writer alive and allows live level changes.
 pub struct LogGuard {
     _guard: tracing_appender::non_blocking::WorkerGuard,
+    filter: reload::Handle<EnvFilter, Registry>,
+}
+
+impl LogGuard {
+    /// Replaces the active filter, affecting file and terminal output.
+    pub fn set_level(&self, level: LogLevel) -> Result<(), LogError> {
+        let filter = EnvFilter::try_new(subscriber_filter(level))
+            .map_err(|error| LogError::InvalidFilter(error.to_string()))?;
+        self.filter.reload(filter).map_err(|_| LogError::Reload)
+    }
 }
 
 /// Logger that writes structured events through `tracing`.
@@ -62,18 +75,33 @@ pub fn init_logging(paths: &AppPaths, level: LogLevel) -> Result<LogGuard, LogEr
     prune_logs(paths.logs_dir(), LOG_RETENTION);
     let appender = tracing_appender::rolling::daily(paths.logs_dir(), LOG_FILE_PREFIX);
     let (writer, guard) = tracing_appender::non_blocking(appender);
-    let filter = EnvFilter::try_new(level.as_filter())
+    let filter = EnvFilter::try_new(subscriber_filter(level))
         .map_err(|error| LogError::InvalidFilter(error.to_string()))?;
+    let (filter_layer, filter_handle) = reload::Layer::new(filter);
+    let file_layer = tracing_subscriber::fmt::layer()
+        .with_ansi(false)
+        .with_writer(writer);
+    let terminal_layer = cfg!(debug_assertions).then(|| {
+        tracing_subscriber::fmt::layer()
+            .with_ansi(true)
+            .with_writer(std::io::stderr)
+    });
     tracing_subscriber::registry()
-        .with(filter)
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_ansi(false)
-                .with_writer(writer),
-        )
+        .with(filter_layer)
+        .with(file_layer)
+        .with(terminal_layer)
         .try_init()
         .map_err(|_| LogError::AlreadyInitialized)?;
-    Ok(LogGuard { _guard: guard })
+    Ok(LogGuard {
+        _guard: guard,
+        filter: filter_handle,
+    })
+}
+
+/// Restricts logging to this application's crates.
+fn subscriber_filter(level: LogLevel) -> String {
+    let level = level.as_filter();
+    format!("dafa={level},dafa_core={level}")
 }
 
 /// Deletes the oldest log files beyond the retention limit.
@@ -140,5 +168,13 @@ mod tests {
     fn levels_map_to_filters() {
         assert_eq!(LogLevel::Info.as_filter(), "info");
         assert_eq!(LogLevel::Trace.as_filter(), "trace");
+    }
+
+    #[test]
+    fn filter_keeps_application_targets_only() {
+        let directive = subscriber_filter(LogLevel::Debug);
+
+        assert_eq!(directive, "dafa=debug,dafa_core=debug");
+        assert!(!directive.contains("wgpu"));
     }
 }

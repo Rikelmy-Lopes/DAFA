@@ -1,5 +1,6 @@
 //! Page file discovery: scanner contract, filters and normalised results.
 
+pub mod downloads;
 pub mod filter;
 pub mod image;
 pub mod scanner;
@@ -7,6 +8,7 @@ pub mod url;
 
 use ::url::Url;
 
+pub use downloads::{download_type, is_download_url};
 pub use filter::{FileType, ScanFilter};
 pub use image::is_image_url;
 pub use scanner::FileScanner;

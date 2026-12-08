@@ -1,6 +1,6 @@
 //! Contract shared by every page scanner.
 
-use url::Url;
+use ::url::Url;
 
 use crate::application::scan::filter::FileType;
 

@@ -101,5 +101,13 @@
   "error.unknown_locale": "The selected language is unavailable.",
   "status.capture_added": "File added to the queue",
   "status.navigation_failed": "Navigation failed",
-  "status.scan_complete": "Page scan complete"
+  "status.scan_complete": "Page scan complete",
+  "download.dialog.title": "New download",
+  "download.dialog.file_name": "File name",
+  "download.dialog.url": "URL",
+  "download.dialog.size": "Size",
+  "download.dialog.size_unknown": "Unknown",
+  "download.dialog.location": "Save to",
+  "download.dialog.start": "Start",
+  "download.dialog.cancel": "Cancel"
 }

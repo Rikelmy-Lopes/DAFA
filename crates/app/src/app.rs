@@ -5,21 +5,32 @@ use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
 use dafa_core::{
-    Catalog, CommandDispatcher, DomainEvent, DownloadService, LogGuard, SettingsService,
+    Catalog, CommandDispatcher, DomainEvent, DownloadService, LogGuard, LogLevel, SettingsService,
     TranslationProvider,
 };
 use eframe::egui::{self, RichText};
 
 use crate::theme::{self, Theme};
 use crate::ui;
+use crate::ui::download_dialog::{show, DialogAction, DialogLabels};
 use crate::viewmodel::{BrowserCommand, Screen, ToastKind, ViewModel};
 use crate::webview::BrowserWebView;
+
+fn paint_backdrop(ui: &mut egui::Ui, rect: egui::Rect, theme: &Theme) {
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        egui::CornerRadius::same(theme.shape.corner),
+        theme.palette.surface,
+    );
+}
 
 /// Root application state owned by the UI thread.
 pub struct DafaApp {
     view_model: ViewModel,
     webview: Option<BrowserWebView>,
-    _log_guard: LogGuard,
+    log_guard: LogGuard,
+    log_level: LogLevel,
 }
 
 /// Dependencies assembled by the composition root.
@@ -37,6 +48,7 @@ impl DafaApp {
     /// Builds the application from the composition root.
     pub fn new(context: &eframe::CreationContext<'_>, dependencies: AppDependencies) -> Self {
         let config = dependencies.settings.current().unwrap_or_default();
+        let log_level = config.log_level;
         let translator: Arc<dyn TranslationProvider> = dependencies.catalog;
         let view_model = ViewModel::new(
             context.egui_ctx.clone(),
@@ -50,7 +62,8 @@ impl DafaApp {
         Self {
             view_model,
             webview: None,
-            _log_guard: dependencies.log_guard,
+            log_guard: dependencies.log_guard,
+            log_level,
         }
     }
 
@@ -100,6 +113,13 @@ impl DafaApp {
         });
     }
 
+    fn sync_log_level(&mut self) {
+        let level = self.view_model.current_config().log_level;
+        if level != self.log_level && self.log_guard.set_level(level).is_ok() {
+            self.log_level = level;
+        }
+    }
+
     fn sync_webview(
         &mut self,
         context: &egui::Context,
@@ -111,6 +131,7 @@ impl DafaApp {
             && self.view_model.screen() == Screen::Browser
             && browser_rect.is_some()
             && !self.view_model.scan_modal_open()
+            && !self.view_model.download_dialog_open()
             && !self.view_model.webview_failed();
 
         let commands = self.view_model.take_browser_commands();
@@ -179,7 +200,19 @@ impl DafaApp {
 impl eframe::App for DafaApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.view_model.poll();
+        self.sync_log_level();
         let theme = theme::apply(ui.ctx(), self.view_model.current_config().theme);
+
+        let labels = DialogLabels {
+            title: self.view_model.t("download.dialog.title"),
+            file_name: self.view_model.t("download.dialog.file_name"),
+            url: self.view_model.t("download.dialog.url"),
+            size: self.view_model.t("download.dialog.size"),
+            size_unknown: self.view_model.t("download.dialog.size_unknown"),
+            location: self.view_model.t("download.dialog.location"),
+            start: self.view_model.t("download.dialog.start"),
+            cancel: self.view_model.t("download.dialog.cancel"),
+        };
 
         self.navigation(ui, &theme);
         ui.separator();
@@ -187,7 +220,25 @@ impl eframe::App for DafaApp {
         let mut browser_rect = None;
         egui::CentralPanel::default().show(ui, |ui| match self.view_model.screen() {
             Screen::Browser => {
-                browser_rect = ui::browser::show(ui, &mut self.view_model, &theme);
+                if self.view_model.download_dialog_open() {
+                    let rect = ui.available_rect_before_wrap();
+                    if rect.height() > theme.spacing.xl {
+                        paint_backdrop(ui, rect, &theme);
+                        if let Some(prompt) = self.view_model.pending_download_mut() {
+                            match show(ui.ctx(), prompt, &labels, &theme) {
+                                DialogAction::Start(_) => {
+                                    self.view_model.start_pending_download();
+                                }
+                                DialogAction::Cancel => {
+                                    self.view_model.cancel_pending_download();
+                                }
+                                DialogAction::None => {}
+                            }
+                        }
+                    }
+                } else {
+                    browser_rect = ui::browser::show(ui, &mut self.view_model, &theme);
+                }
             }
             Screen::Downloads => {
                 ui::downloads::show(ui, &mut self.view_model, &theme);

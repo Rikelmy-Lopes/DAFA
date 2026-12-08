@@ -6,12 +6,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dafa_core::{
-    normalize_url, propose_files, ApplicationError, CancelDownload, Command, CommandDispatcher,
-    Config, DiscoveredFile, DomainEvent, Download, DownloadId, DownloadService, FileLink, FileType,
-    PauseDownload, QueueDownload, RemoveDownload, ResumeDownload, RetryDownload, SaveSettings,
-    ScanFilter, StartDownload, TranslationProvider,
+    normalize_url, propose_files, suggest_file_name, ApplicationError, CancelDownload, Command,
+    CommandDispatcher, Config, DiscoveredFile, DomainEvent, Download, DownloadId, DownloadService,
+    FileLink, FileType, PauseDownload, QueueDownload, RemoveDownload, ResumeDownload,
+    RetryDownload, SaveSettings, ScanFilter, StartDownload, TranslationProvider,
 };
 use eframe::egui;
+
+use crate::download_prompt::{sanitize_file_name, DownloadPrompt};
 
 const TOAST_LIFETIME: Duration = Duration::from_secs(4);
 
@@ -38,6 +40,7 @@ pub enum BrowserCommand {
 #[derive(Debug, Clone)]
 pub enum BrowserMessage {
     Scan(Vec<DiscoveredFile>),
+    DownloadRequested(String),
     Loaded(String),
 }
 
@@ -115,6 +118,7 @@ pub struct ViewModel {
     browser_input: String,
     current_url: String,
     browser_commands: Vec<BrowserCommand>,
+    pending_download: Option<DownloadPrompt>,
     confirmation: Option<DownloadAction>,
     toast: Option<Toast>,
     webview_failed: bool,
@@ -157,6 +161,7 @@ impl ViewModel {
             browser_input: String::new(),
             current_url: String::new(),
             browser_commands: Vec::new(),
+            pending_download: None,
             confirmation: None,
             toast: None,
             webview_failed: false,
@@ -337,6 +342,44 @@ impl ViewModel {
         std::mem::take(&mut self.browser_commands)
     }
 
+    /// Returns true when the download confirmation dialog is visible.
+    pub fn download_dialog_open(&self) -> bool {
+        self.pending_download.is_some()
+    }
+
+    /// Opens the confirmation dialog for one captured download URL.
+    pub fn download_url(&mut self, url: String) {
+        let file_name = suggest_file_name(&url);
+        self.pending_download = Some(DownloadPrompt::new(
+            url,
+            file_name,
+            None,
+            &self.downloads_dir,
+        ));
+    }
+
+    /// Returns the download waiting for confirmation for in-place editing.
+    pub fn pending_download_mut(&mut self) -> Option<&mut DownloadPrompt> {
+        self.pending_download.as_mut()
+    }
+
+    /// Queues the confirmed download with its edited metadata.
+    pub fn start_pending_download(&mut self) {
+        let Some(prompt) = self.pending_download.take() else {
+            return;
+        };
+        self.dispatch(
+            Box::new(QueueDownload::new(prompt.url, prompt.destination)),
+            Some("status.capture_added"),
+            None,
+        );
+    }
+
+    /// Discards the pending download without touching the queue.
+    pub fn cancel_pending_download(&mut self) {
+        self.pending_download = None;
+    }
+
     /// Queues one scan result for download.
     pub fn download_scan_result(&mut self, link: FileLink) {
         let destination = self.destination_for(&link.file_name);
@@ -433,6 +476,9 @@ impl ViewModel {
                     self.scan_results = propose_files(files, &self.scan_filter);
                     self.show_toast("status.scan_complete", ToastKind::Success);
                 }
+                BrowserMessage::DownloadRequested(url) => {
+                    self.download_url(url);
+                }
             }
         }
         if let Some(toast) = &self.toast {
@@ -484,28 +530,6 @@ impl ViewModel {
             kind,
             shown_at: Instant::now(),
         });
-    }
-}
-
-fn sanitize_file_name(value: &str) -> String {
-    let mut name: String = value
-        .chars()
-        .map(|character| {
-            if matches!(
-                character,
-                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
-            ) {
-                '_'
-            } else {
-                character
-            }
-        })
-        .collect();
-    name = name.trim().trim_matches('.').to_owned();
-    if name.is_empty() {
-        "download".to_owned()
-    } else {
-        name
     }
 }
 

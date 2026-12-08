@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::sync::mpsc::Sender;
 
-use dafa_core::{DiscoveredFile, FileType};
+use dafa_core::{is_download_url, DiscoveredFile, FileType};
 use eframe::egui;
 use serde::Deserialize;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
@@ -16,6 +16,11 @@ use crate::viewmodel::BrowserMessage;
 struct ScannedItem {
     #[serde(rename = "type")]
     file_type: String,
+    url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DownloadRequest {
     url: String,
 }
 
@@ -36,6 +41,7 @@ impl BrowserWebView {
         messages: Sender<BrowserMessage>,
     ) -> Result<Self, String> {
         let ipc_messages = messages.clone();
+        let navigation_messages = messages.clone();
         let bounds = bounds(rect, scale);
         let builder = WebViewBuilder::new()
             .with_url(initial_url)
@@ -43,7 +49,8 @@ impl BrowserWebView {
             .with_focused(false)
             .with_initialization_script(scanners::initialization_script())
             .with_ipc_handler(move |request| {
-                if let Ok(items) = serde_json::from_str::<Vec<ScannedItem>>(request.body()) {
+                let body = request.body();
+                if let Ok(items) = serde_json::from_str::<Vec<ScannedItem>>(body) {
                     let discovered = items
                         .into_iter()
                         .filter_map(|item| {
@@ -55,7 +62,16 @@ impl BrowserWebView {
                         })
                         .collect();
                     let _ = ipc_messages.send(BrowserMessage::Scan(discovered));
+                } else if let Ok(download) = serde_json::from_str::<DownloadRequest>(body) {
+                    let _ = ipc_messages.send(BrowserMessage::DownloadRequested(download.url));
                 }
+            })
+            .with_navigation_handler(move |url| {
+                if is_download_url(&url) {
+                    let _ = navigation_messages.send(BrowserMessage::DownloadRequested(url));
+                    return false;
+                }
+                true
             })
             .with_on_page_load_handler(move |event, url| {
                 if matches!(event, PageLoadEvent::Finished) {
