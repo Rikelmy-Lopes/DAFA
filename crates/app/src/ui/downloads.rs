@@ -1,6 +1,6 @@
 //! Downloads screen: queue rows, progress and lifecycle actions.
 
-use dafa_core::{Download, DownloadState};
+use dafa_core::{format_progress_with_unknown, Download, DownloadState};
 use eframe::egui::{self, RichText};
 
 use crate::theme::Theme;
@@ -69,13 +69,11 @@ fn show_row(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme, downlo
                 Some(total) if total > 0 => downloaded as f32 / total as f32,
                 _ => 0.0,
             };
-            let progress_text = match total {
-                Some(total) => format!("{downloaded} / {total}"),
-                None => format!(
-                    "{downloaded} - {}",
-                    view_model.t("downloads.progress.unknown")
-                ),
-            };
+            let progress_text = format_progress_with_unknown(
+                downloaded,
+                total,
+                &view_model.t("downloads.progress.unknown"),
+            );
             ui.add(
                 egui::ProgressBar::new(fraction)
                     .desired_width(ui.available_width())

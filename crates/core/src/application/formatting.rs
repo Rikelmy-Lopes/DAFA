@@ -1,0 +1,106 @@
+//! Pure formatting rules for download progress.
+
+const UNITS: [&str; 7] = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
+
+/// Formats a byte count with two decimal places.
+///
+/// The unit scales at 1024, so 1024 bytes become `1.00KB`.
+pub fn format_size(bytes: u64) -> String {
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.2}{}", UNITS[unit])
+}
+
+/// Formats a download's progress as `percentage% | downloaded/total`.
+///
+/// The percentage is unknown (`--%`) when the total is zero or not reported.
+pub fn format_progress(downloaded: u64, total: Option<u64>) -> String {
+    format_progress_with_unknown(downloaded, total, "?")
+}
+
+/// Formats progress and uses `unknown_total` when no total is reported.
+pub fn format_progress_with_unknown(
+    downloaded: u64,
+    total: Option<u64>,
+    unknown_total: &str,
+) -> String {
+    let downloaded_text = format_size(downloaded);
+    let Some(total) = total.filter(|total| *total > 0) else {
+        return format!("--% | {downloaded_text}/{unknown_total}");
+    };
+    let total_text = format_size(total);
+    let percentage = ((downloaded as f64 / total as f64) * 100.0)
+        .floor()
+        .clamp(0.0, 100.0) as u64;
+    format!("{percentage}% | {downloaded_text}/{total_text}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_bytes_with_two_decimals() {
+        assert_eq!(format_size(500), "500.00B");
+    }
+
+    #[test]
+    fn scales_to_the_next_unit_at_1024() {
+        assert_eq!(format_size(1024), "1.00KB");
+        assert_eq!(format_size(1024 * 1024), "1.00MB");
+        assert_eq!(format_size(1024 * 1024 * 1024), "1.00GB");
+    }
+
+    #[test]
+    fn keeps_two_decimals_for_fractional_values() {
+        assert_eq!(format_size(1536 * 1024), "1.50MB");
+    }
+
+    #[test]
+    fn formats_progress_with_percentage_and_sizes() {
+        assert_eq!(
+            format_progress(100 * 1024 * 1024, Some(1000 * 1024 * 1024)),
+            "10% | 100.00MB/1000.00MB"
+        );
+    }
+
+    #[test]
+    fn formats_a_fractional_progress() {
+        let downloaded = (10 * 100 + 23) * 1024 * 1024 / 100;
+
+        assert_eq!(
+            format_progress(downloaded, Some(100 * 1024 * 1024)),
+            "10% | 10.23MB/100.00MB"
+        );
+    }
+
+    #[test]
+    fn handles_an_unknown_total() {
+        assert_eq!(format_progress(10 * 1024 * 1024, None), "--% | 10.00MB/?");
+    }
+
+    #[test]
+    fn uses_a_custom_unknown_total() {
+        assert_eq!(
+            format_progress_with_unknown(10 * 1024 * 1024, None, "unknown"),
+            "--% | 10.00MB/unknown"
+        );
+    }
+
+    #[test]
+    fn handles_a_zero_total() {
+        assert_eq!(format_progress(0, Some(0)), "--% | 0.00B/?");
+    }
+
+    #[test]
+    fn clamps_the_percentage_at_hundred() {
+        assert_eq!(
+            format_progress(1024 * 1024, Some(1024 * 1024 - 1)),
+            "100% | 1.00MB/1024.00KB"
+        );
+    }
+}

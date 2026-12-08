@@ -5,6 +5,7 @@ pub mod config;
 pub mod dispatcher;
 pub mod errors;
 pub mod events;
+pub mod formatting;
 pub mod media;
 pub mod naming;
 pub mod ports;
