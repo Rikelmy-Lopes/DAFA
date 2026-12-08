@@ -1,7 +1,7 @@
 //! Download use cases: queueing, lifecycle transitions and transfer orchestration.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, RwLock};
@@ -129,9 +129,20 @@ impl DownloadService {
                 parsed.scheme().to_owned(),
             ));
         }
+        let mut state = self.state()?;
+        let reserved: Vec<PathBuf> = state
+            .downloads
+            .values()
+            .map(|download| download.destination().to_path_buf())
+            .collect();
+        let destination = self
+            .inner
+            .ports
+            .storage
+            .unique_destination(&destination, &reserved)
+            .map_err(ApplicationError::Storage)?;
         let id = self.inner.ports.ids.next_download_id();
         let download = Download::new(id.clone(), parsed.to_string(), destination)?;
-        let mut state = self.state()?;
         state.downloads.insert(id.clone(), download);
         state.queue.enqueue(id.clone());
         drop(state);
@@ -139,6 +150,18 @@ impl DownloadService {
         self.emit(DomainEvent::DownloadQueued { id: id.clone() });
         self.emit(DomainEvent::QueueChanged);
         Ok(id)
+    }
+
+    /// Returns a destination that does not collide with a tracked download.
+    ///
+    /// The queue also checks the filesystem before enqueueing. This query does
+    /// not touch the disk, so callers use it for previews.
+    pub fn available_destination(&self, destination: &Path) -> Result<PathBuf, ApplicationError> {
+        let reserved = self.tracked_destinations()?;
+        Ok(crate::application::naming::unique_path(
+            destination,
+            |candidate| !reserved.iter().any(|taken| taken == candidate),
+        ))
     }
 
     /// Starts a queued download and runs its transfer to completion.
@@ -323,6 +346,31 @@ impl DownloadService {
         let Some(target) = corrected_path(destination, extension) else {
             return destination.to_path_buf();
         };
+        let reserved = match self.tracked_destinations() {
+            Ok(reserved) => reserved,
+            Err(error) => {
+                self.inner
+                    .ports
+                    .logger
+                    .warn(&format!("could not read the download list: {error}"));
+                return destination.to_path_buf();
+            }
+        };
+        let target = match self
+            .inner
+            .ports
+            .storage
+            .unique_destination(&target, &reserved)
+        {
+            Ok(target) => target,
+            Err(error) => {
+                self.inner
+                    .ports
+                    .logger
+                    .warn(&format!("could not choose a file name: {error}"));
+                return destination.to_path_buf();
+            }
+        };
         match self.inner.ports.storage.rename(destination, &target) {
             Ok(published) => published,
             Err(error) => {
@@ -426,6 +474,16 @@ impl DownloadService {
             .get(id)
             .map(|download| download.destination().to_path_buf())
             .ok_or(ApplicationError::DownloadNotFound)
+    }
+
+    /// Returns the destination of every tracked download.
+    fn tracked_destinations(&self) -> Result<Vec<PathBuf>, ApplicationError> {
+        let state = self.state()?;
+        Ok(state
+            .downloads
+            .values()
+            .map(|download| download.destination().to_path_buf())
+            .collect())
     }
 
     fn state(&self) -> Result<std::sync::MutexGuard<'_, ServiceState>, ApplicationError> {

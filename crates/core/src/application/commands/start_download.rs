@@ -31,7 +31,7 @@ mod tests {
     use super::*;
     use crate::application::commands::test_support::fixture;
     use crate::domain::download::DownloadState;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn completes_a_transfer() {
@@ -84,5 +84,29 @@ mod tests {
             downloads[0].destination(),
             std::path::Path::new("image.jpg")
         );
+    }
+
+    #[test]
+    fn extension_correction_avoids_a_tracked_destination() {
+        let test = fixture();
+        let first = test
+            .service
+            .queue_download("https://example.test/first", PathBuf::from("file.jpg"))
+            .expect("first");
+        StartDownload::new(first)
+            .execute(&test.context())
+            .expect("first");
+
+        let second = test
+            .service
+            .queue_download("https://example.test/second", PathBuf::from("file.bin"))
+            .expect("second");
+        StartDownload::new(second)
+            .execute(&test.context())
+            .expect("second");
+
+        let downloads = test.service.list_downloads().expect("list");
+        assert_eq!(downloads[0].destination(), Path::new("file.jpg"));
+        assert_eq!(downloads[1].destination(), Path::new("file-1.jpg"));
     }
 }

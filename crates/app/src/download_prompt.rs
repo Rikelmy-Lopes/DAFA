@@ -44,12 +44,17 @@ impl DownloadPrompt {
         self.destination = directory.join(&self.file_name);
     }
 
-    /// Replaces the full destination path.
-    pub fn set_destination(&mut self, value: &str) {
-        self.destination = PathBuf::from(value);
+    /// Replaces the full destination and keeps the file name in sync.
+    pub fn set_destination_path(&mut self, destination: PathBuf) {
+        self.destination = destination;
         if let Some(name) = self.destination.file_name() {
             self.file_name = name.to_string_lossy().into_owned();
         }
+    }
+
+    /// Replaces the full destination path.
+    pub fn set_destination(&mut self, value: &str) {
+        self.set_destination_path(PathBuf::from(value));
     }
 }
 

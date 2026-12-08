@@ -18,6 +18,7 @@ The repository now contains the Rust workspace described by the design documents
 - `AppPaths` for Windows and Linux configuration, log and download locations.
 - Tracing logger with daily rotation, bounded retention and a flush guard.
 - Filesystem storage using sibling `.part` files with resume and atomic publication.
+- Numbered destination allocation: a download never overwrites an existing or already tracked file name.
 - HTTP transport with range-based resume and cooperative cancellation.
 - File extension correction on completion, using the response content type or magic bytes, so captured images open in normal viewers.
 - Browser screen, downloads screen and settings screen built from a shared theme module.

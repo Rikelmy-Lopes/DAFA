@@ -350,12 +350,12 @@ impl ViewModel {
     /// Opens the confirmation dialog for one captured download URL.
     pub fn download_url(&mut self, url: String) {
         let file_name = suggest_file_name(&url);
-        self.pending_download = Some(DownloadPrompt::new(
-            url,
-            file_name,
-            None,
-            &self.downloads_dir,
-        ));
+        let mut prompt = DownloadPrompt::new(url, file_name, None, &self.downloads_dir);
+        match self.service.available_destination(&prompt.destination) {
+            Ok(destination) => prompt.set_destination_path(destination),
+            Err(error) => self.show_toast(error_key(&error), ToastKind::Error),
+        }
+        self.pending_download = Some(prompt);
     }
 
     /// Returns the download waiting for confirmation for in-place editing.

@@ -39,7 +39,9 @@ mod tests {
     use super::*;
     use crate::application::commands::test_support::fixture;
     use crate::application::events::DomainEvent;
+    use crate::application::ports::DownloadStorage;
     use crate::domain::download::DownloadState;
+    use std::path::Path;
 
     #[test]
     fn queues_a_valid_url() {
@@ -75,5 +77,49 @@ mod tests {
     fn has_a_stable_id() {
         let command = QueueDownload::new("https://example.test", PathBuf::from("a"));
         assert_eq!(command.id(), "download.queue");
+    }
+
+    #[test]
+    fn numbers_the_destination_when_the_file_exists() {
+        let test = fixture();
+        let destination = PathBuf::from("cat.png");
+        test.storage.finalize(&destination).expect("finalize");
+
+        let command = QueueDownload::new("https://example.test/cat.png", destination);
+
+        command.execute(&test.context()).expect("execute");
+
+        let downloads = test.service.list_downloads().expect("list");
+        assert_eq!(downloads[0].destination(), Path::new("cat-1.png"));
+    }
+
+    #[test]
+    fn numbers_a_second_download_with_the_same_destination() {
+        let test = fixture();
+        QueueDownload::new("https://example.test/one.bin", PathBuf::from("file.bin"))
+            .execute(&test.context())
+            .expect("first");
+        QueueDownload::new("https://example.test/two.bin", PathBuf::from("file.bin"))
+            .execute(&test.context())
+            .expect("second");
+
+        let downloads = test.service.list_downloads().expect("list");
+        assert_eq!(downloads[0].destination(), Path::new("file.bin"));
+        assert_eq!(downloads[1].destination(), Path::new("file-1.bin"));
+    }
+
+    #[test]
+    fn preview_skips_tracked_downloads() {
+        let test = fixture();
+        QueueDownload::new("https://example.test/one.bin", PathBuf::from("file.bin"))
+            .execute(&test.context())
+            .expect("first");
+
+        let available = test
+            .service
+            .available_destination(Path::new("file.bin"))
+            .expect("available");
+
+        assert_eq!(available, PathBuf::from("file-1.bin"));
     }
 }

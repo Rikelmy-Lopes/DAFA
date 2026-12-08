@@ -1,6 +1,6 @@
 //! Ports required by the application and implemented by infrastructure.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use thiserror::Error;
@@ -78,6 +78,12 @@ pub trait DownloadStorage: Send + Sync {
     fn finalize(&self, destination: &Path) -> Result<(), StorageError>;
     /// Deletes the partial file and any published destination.
     fn discard(&self, destination: &Path) -> Result<(), StorageError>;
+    /// Returns a destination that is free on disk and not listed in `reserved`.
+    fn unique_destination(
+        &self,
+        destination: &Path,
+        reserved: &[PathBuf],
+    ) -> Result<PathBuf, StorageError>;
     /// Renames a published file, returning the path actually used.
     fn rename(&self, from: &Path, to: &Path) -> Result<std::path::PathBuf, StorageError>;
 }

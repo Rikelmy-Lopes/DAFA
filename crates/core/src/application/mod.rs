@@ -6,6 +6,7 @@ pub mod dispatcher;
 pub mod errors;
 pub mod events;
 pub mod media;
+pub mod naming;
 pub mod ports;
 pub mod scan;
 pub mod service;

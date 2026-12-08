@@ -62,6 +62,7 @@ Every screen accounts for loading, empty, error, partial and success. Empty and 
 ## Interaction
 
 - Row selection and activation are separate actions.
+- A download never overwrites an existing file; when the name is taken, the queue saves a numbered copy.
 - Destructive actions require confirmation; the confirm button names the action.
 - Recoverable errors appear as a transient message plus a log entry. Blocking errors use a modal.
 

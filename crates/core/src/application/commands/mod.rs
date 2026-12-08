@@ -34,6 +34,7 @@ pub trait Command: Send + Sync {
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    use std::collections::HashSet;
     use std::path::{Path, PathBuf};
     use std::sync::mpsc::{self, Receiver};
     use std::sync::{Arc, Mutex};
@@ -114,6 +115,7 @@ pub(crate) mod test_support {
     pub(crate) struct MemoryStorage {
         pub(crate) discarded: Mutex<Vec<PathBuf>>,
         pub(crate) renamed: Mutex<Vec<(PathBuf, PathBuf)>>,
+        files: Mutex<HashSet<PathBuf>>,
     }
 
     impl DownloadStorage for MemoryStorage {
@@ -129,8 +131,26 @@ pub(crate) mod test_support {
             Ok(())
         }
 
-        fn finalize(&self, _destination: &Path) -> Result<(), StorageError> {
+        fn finalize(&self, destination: &Path) -> Result<(), StorageError> {
+            self.files
+                .lock()
+                .expect("lock")
+                .insert(destination.to_path_buf());
             Ok(())
+        }
+
+        fn unique_destination(
+            &self,
+            destination: &Path,
+            reserved: &[PathBuf],
+        ) -> Result<PathBuf, StorageError> {
+            let files = self.files.lock().expect("lock");
+            Ok(crate::application::naming::unique_path(
+                destination,
+                |candidate| {
+                    !files.contains(candidate) && !reserved.iter().any(|taken| taken == candidate)
+                },
+            ))
         }
 
         fn discard(&self, destination: &Path) -> Result<(), StorageError> {
@@ -138,6 +158,7 @@ pub(crate) mod test_support {
                 .lock()
                 .expect("lock")
                 .push(destination.to_path_buf());
+            self.files.lock().expect("lock").remove(destination);
             Ok(())
         }
 

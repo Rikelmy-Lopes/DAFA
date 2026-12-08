@@ -79,39 +79,25 @@ impl DownloadStorage for FsStorage {
     }
 
     fn rename(&self, from: &Path, to: &Path) -> Result<PathBuf, StorageError> {
-        let target = unique_path(to);
+        let target = crate::application::naming::unique_path(to, |candidate| !candidate.exists());
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|error| StorageError::Io(error.to_string()))?;
         }
         fs::rename(from, &target).map_err(|error| StorageError::Io(error.to_string()))?;
         Ok(target)
     }
-}
 
-/// Returns a free path, adding a numeric suffix when the name is taken.
-fn unique_path(path: &Path) -> PathBuf {
-    if !path.exists() {
-        return path.to_path_buf();
+    /// Returns a destination that is free on disk and not already reserved.
+    fn unique_destination(
+        &self,
+        destination: &Path,
+        reserved: &[PathBuf],
+    ) -> Result<PathBuf, StorageError> {
+        Ok(crate::application::naming::unique_path(
+            destination,
+            |candidate| !candidate.exists() && !reserved.iter().any(|taken| taken == candidate),
+        ))
     }
-    let stem = path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "download".to_owned());
-    let extension = path
-        .extension()
-        .map(|extension| extension.to_string_lossy().into_owned());
-    let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
-    for index in 1..=9999 {
-        let candidate_name = match &extension {
-            Some(extension) => format!("{stem}-{index}.{extension}"),
-            None => format!("{stem}-{index}"),
-        };
-        let candidate = parent.join(candidate_name);
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    path.to_path_buf()
 }
 
 #[cfg(test)]
@@ -184,5 +170,32 @@ mod tests {
         assert_eq!(renamed, directory.path().join("image-1.jpg"));
         assert_eq!(fs::read(&target).expect("read old"), b"old");
         assert_eq!(fs::read(&renamed).expect("read new"), b"new");
+    }
+
+    #[test]
+    fn unique_destination_skips_an_existing_file() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("file.bin");
+        fs::write(&destination, b"old").expect("write");
+
+        let available = FsStorage
+            .unique_destination(&destination, &[])
+            .expect("unique destination");
+
+        assert_eq!(available, directory.path().join("file-1.bin"));
+        assert_eq!(fs::read(&destination).expect("read"), b"old");
+    }
+
+    #[test]
+    fn unique_destination_skips_reserved_paths() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("file.bin");
+        let reserved = vec![directory.path().join("file.bin")];
+
+        let available = FsStorage
+            .unique_destination(&destination, &reserved)
+            .expect("unique destination");
+
+        assert_eq!(available, directory.path().join("file-1.bin"));
     }
 }
