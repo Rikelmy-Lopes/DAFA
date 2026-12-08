@@ -1,0 +1,12 @@
+//! Application layer: use cases, commands, events, ports and configuration.
+
+pub mod commands;
+pub mod config;
+pub mod dispatcher;
+pub mod errors;
+pub mod events;
+pub mod media;
+pub mod ports;
+pub mod scan;
+pub mod service;
+pub mod settings;

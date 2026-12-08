@@ -1,0 +1,123 @@
+//! Ports required by the application and implemented by infrastructure.
+
+use std::path::Path;
+use std::time::SystemTime;
+
+use thiserror::Error;
+
+use crate::application::config::{Config, ConfigError};
+use crate::domain::download::DownloadId;
+
+/// Network transfer failure.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum TransportError {
+    /// The request could not be completed.
+    #[error("network failure: {0}")]
+    Network(String),
+    /// The server rejected the request.
+    #[error("server returned status {0}")]
+    HttpStatus(u16),
+    /// The request was cancelled by the application.
+    #[error("transfer cancelled")]
+    Cancelled,
+}
+
+/// Filesystem failure.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum StorageError {
+    /// A file could not be created, written or read.
+    #[error("filesystem failure: {0}")]
+    Io(String),
+    /// The destination does not contain a file name.
+    #[error("destination has no file name")]
+    MissingFileName,
+}
+
+/// Asynchronous-friendly transfer abstraction with resume and cancellation.
+pub trait DownloadTransport: Send + Sync {
+    /// Transfers one source to its destination, reporting progress and honouring cancellation.
+    fn download(
+        &self,
+        request: &TransferRequest,
+        on_progress: &mut dyn FnMut(u64, Option<u64>),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<TransferOutcome, TransportError>;
+}
+
+/// Everything a transport needs to perform one transfer.
+#[derive(Debug, Clone)]
+pub struct TransferRequest {
+    /// Source URL.
+    pub url: String,
+    /// Final destination path.
+    pub destination: std::path::PathBuf,
+    /// Maximum number of segments to request.
+    pub segment_count: usize,
+}
+
+/// Summary of a completed transfer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferOutcome {
+    /// Total bytes transferred.
+    pub downloaded: u64,
+    /// Total size when the server reported it.
+    pub total: Option<u64>,
+    /// Extension inferred from the response content type or file signature.
+    pub extension: Option<String>,
+}
+
+/// Partial-file management used by transfers.
+pub trait DownloadStorage: Send + Sync {
+    /// Returns the number of bytes already present in the partial file.
+    fn existing_len(&self, destination: &Path) -> Result<u64, StorageError>;
+    /// Removes a stale partial file before a new transfer starts.
+    fn reset(&self, destination: &Path) -> Result<(), StorageError>;
+    /// Appends bytes to the partial file.
+    fn append(&self, destination: &Path, bytes: &[u8]) -> Result<(), StorageError>;
+    /// Publishes the partial file at the destination path.
+    fn finalize(&self, destination: &Path) -> Result<(), StorageError>;
+    /// Deletes the partial file and any published destination.
+    fn discard(&self, destination: &Path) -> Result<(), StorageError>;
+    /// Renames a published file, returning the path actually used.
+    fn rename(&self, from: &Path, to: &Path) -> Result<std::path::PathBuf, StorageError>;
+}
+
+/// Persistent configuration storage.
+pub trait ConfigRepository: Send + Sync {
+    /// Loads configuration, recovering to defaults when the file is malformed.
+    fn load(&self) -> Result<Config, ConfigError>;
+    /// Saves configuration atomically.
+    fn save(&self, config: &Config) -> Result<(), ConfigError>;
+}
+
+/// Structured logging port.
+pub trait Logger: Send + Sync {
+    /// Records a lifecycle message.
+    fn info(&self, message: &str);
+    /// Records a recoverable problem.
+    fn warn(&self, message: &str);
+    /// Records a failure the user must see.
+    fn error(&self, message: &str);
+    /// Records flow details.
+    fn debug(&self, message: &str);
+}
+
+/// Key lookup with English fallback.
+pub trait TranslationProvider: Send + Sync {
+    /// Returns the text for a dotted key in the requested locale.
+    fn translate(&self, locale: &str, key: &str) -> String;
+    /// Returns the locales shipped in the binary.
+    fn locales(&self) -> Vec<String>;
+}
+
+/// Timestamps for events and logs.
+pub trait Clock: Send + Sync {
+    /// Returns the current instant.
+    fn now(&self) -> SystemTime;
+}
+
+/// Stable identifier creation.
+pub trait IdGenerator: Send + Sync {
+    /// Returns a new unique download identifier.
+    fn next_download_id(&self) -> DownloadId;
+}

@@ -1,0 +1,215 @@
+//! Commands, their dispatcher and the shared execution context.
+
+pub mod cancel_download;
+pub mod pause_download;
+pub mod queue_download;
+pub mod remove_download;
+pub mod resume_download;
+pub mod retry_download;
+pub mod save_settings;
+pub mod start_download;
+
+use std::sync::Arc;
+
+use crate::application::errors::ApplicationError;
+use crate::application::service::DownloadService;
+use crate::application::settings::SettingsService;
+
+/// State available to every command.
+pub struct CommandContext {
+    /// Download use cases.
+    pub downloads: Arc<DownloadService>,
+    /// Configuration use cases.
+    pub settings: Arc<SettingsService>,
+}
+
+/// A UI intent with a stable identifier and one use-case call.
+pub trait Command: Send + Sync {
+    /// Stable identifier used for dispatch, logging and tests.
+    fn id(&self) -> &'static str;
+
+    /// Executes the use case and publishes events.
+    fn execute(&self, context: &CommandContext) -> Result<(), ApplicationError>;
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc::{self, Receiver};
+    use std::sync::{Arc, Mutex};
+    use std::time::SystemTime;
+
+    use crate::application::config::Config;
+    use crate::application::events::DomainEvent;
+    use crate::application::ports::{
+        Clock, ConfigRepository, DownloadStorage, DownloadTransport, IdGenerator, Logger,
+        StorageError, TransferOutcome, TransferRequest, TransportError,
+    };
+    use crate::application::service::{DownloadService, ServicePorts};
+    use crate::application::settings::SettingsService;
+    use crate::domain::download::DownloadId;
+
+    pub(crate) struct Fixture {
+        pub(crate) service: Arc<DownloadService>,
+        pub(crate) settings: Arc<SettingsService>,
+        pub(crate) receiver: Mutex<Receiver<DomainEvent>>,
+        pub(crate) storage: Arc<MemoryStorage>,
+        pub(crate) config: Config,
+    }
+
+    pub(crate) fn fixture() -> Fixture {
+        let (sender, receiver) = mpsc::channel();
+        let config = Config::default();
+        let storage = Arc::new(MemoryStorage::default());
+        let service = Arc::new(
+            DownloadService::new(
+                ServicePorts {
+                    transport: Arc::new(FakeTransport),
+                    storage: storage.clone(),
+                    clock: Arc::new(FixedClock),
+                    ids: Arc::new(SequentialIds::default()),
+                    logger: Arc::new(NoopLogger),
+                },
+                config.clone(),
+                sender,
+            )
+            .expect("service"),
+        );
+        let settings = Arc::new(
+            SettingsService::new(Arc::new(MemoryConfig::default()), Arc::new(NoopLogger))
+                .expect("settings"),
+        );
+        Fixture {
+            service,
+            settings,
+            receiver: Mutex::new(receiver),
+            storage,
+            config,
+        }
+    }
+
+    pub(crate) struct FakeTransport;
+
+    impl DownloadTransport for FakeTransport {
+        fn download(
+            &self,
+            _request: &TransferRequest,
+            on_progress: &mut dyn FnMut(u64, Option<u64>),
+            cancelled: &dyn Fn() -> bool,
+        ) -> Result<TransferOutcome, TransportError> {
+            on_progress(5, Some(10));
+            if cancelled() {
+                return Err(TransportError::Cancelled);
+            }
+            on_progress(10, Some(10));
+            Ok(TransferOutcome {
+                downloaded: 10,
+                total: Some(10),
+                extension: Some("jpg".to_owned()),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    pub(crate) struct MemoryStorage {
+        pub(crate) discarded: Mutex<Vec<PathBuf>>,
+        pub(crate) renamed: Mutex<Vec<(PathBuf, PathBuf)>>,
+    }
+
+    impl DownloadStorage for MemoryStorage {
+        fn existing_len(&self, _destination: &Path) -> Result<u64, StorageError> {
+            Ok(0)
+        }
+
+        fn reset(&self, _destination: &Path) -> Result<(), StorageError> {
+            Ok(())
+        }
+
+        fn append(&self, _destination: &Path, _bytes: &[u8]) -> Result<(), StorageError> {
+            Ok(())
+        }
+
+        fn finalize(&self, _destination: &Path) -> Result<(), StorageError> {
+            Ok(())
+        }
+
+        fn discard(&self, destination: &Path) -> Result<(), StorageError> {
+            self.discarded
+                .lock()
+                .expect("lock")
+                .push(destination.to_path_buf());
+            Ok(())
+        }
+
+        fn rename(&self, from: &Path, to: &Path) -> Result<PathBuf, StorageError> {
+            self.renamed
+                .lock()
+                .expect("lock")
+                .push((from.to_path_buf(), to.to_path_buf()));
+            Ok(to.to_path_buf())
+        }
+    }
+
+    pub(crate) struct FixedClock;
+
+    impl Clock for FixedClock {
+        fn now(&self) -> SystemTime {
+            SystemTime::UNIX_EPOCH
+        }
+    }
+
+    #[derive(Default)]
+    pub(crate) struct SequentialIds {
+        next: Mutex<u64>,
+    }
+
+    impl IdGenerator for SequentialIds {
+        fn next_download_id(&self) -> DownloadId {
+            let mut next = self.next.lock().expect("lock");
+            *next += 1;
+            DownloadId::new(format!("dl-{next}")).expect("valid id")
+        }
+    }
+
+    pub(crate) struct NoopLogger;
+
+    impl Logger for NoopLogger {
+        fn info(&self, _message: &str) {}
+        fn warn(&self, _message: &str) {}
+        fn error(&self, _message: &str) {}
+        fn debug(&self, _message: &str) {}
+    }
+
+    #[derive(Default)]
+    pub(crate) struct MemoryConfig {
+        pub(crate) saved: Mutex<Option<Config>>,
+    }
+
+    impl ConfigRepository for MemoryConfig {
+        fn load(&self) -> Result<Config, crate::application::config::ConfigError> {
+            Ok(Config::default())
+        }
+
+        fn save(&self, config: &Config) -> Result<(), crate::application::config::ConfigError> {
+            *self.saved.lock().expect("lock") = Some(config.clone());
+            Ok(())
+        }
+    }
+
+    impl Fixture {
+        pub(crate) fn context(&self) -> crate::application::commands::CommandContext {
+            crate::application::commands::CommandContext {
+                downloads: self.service.clone(),
+                settings: self.settings.clone(),
+            }
+        }
+
+        pub(crate) fn drain(&self) -> Vec<DomainEvent> {
+            self.receiver
+                .lock()
+                .expect("lock")
+                .try_iter()
+                .collect::<Vec<_>>()
+        }
+    }
+}

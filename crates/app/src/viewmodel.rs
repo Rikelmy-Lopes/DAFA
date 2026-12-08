@@ -1,0 +1,489 @@
+//! Screen state, command dispatch and event polling.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use dafa_core::{
+    normalize_url, propose_page_images, ApplicationError, CancelDownload, Command,
+    CommandDispatcher, Config, DomainEvent, Download, DownloadId, DownloadService, ImageLink,
+    PauseDownload, QueueDownload, RemoveDownload, ResumeDownload, RetryDownload, SaveSettings,
+    StartDownload, TranslationProvider,
+};
+use eframe::egui;
+
+const TOAST_LIFETIME: Duration = Duration::from_secs(4);
+
+/// Screens reachable from the top navigation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Browser,
+    Downloads,
+    Settings,
+}
+
+/// Browser intents applied to the native webview.
+#[derive(Debug, Clone)]
+pub enum BrowserCommand {
+    Navigate(String),
+    Back,
+    Forward,
+    Reload,
+    Rescan,
+    FocusParent,
+}
+
+/// Messages from the webview callbacks.
+#[derive(Debug, Clone)]
+pub enum BrowserMessage {
+    Scan(Vec<String>),
+    Loaded(String),
+}
+
+/// Actions available on one download.
+#[derive(Debug, Clone)]
+pub enum DownloadAction {
+    Start(DownloadId),
+    Pause(DownloadId),
+    Resume(DownloadId),
+    Cancel(DownloadId),
+    Retry(DownloadId),
+    Remove(DownloadId),
+}
+
+impl DownloadAction {
+    /// Returns the confirmation key when the action is destructive.
+    pub fn confirmation(&self) -> Option<(&'static str, &'static str, &'static str)> {
+        match self {
+            Self::Cancel(_) => Some((
+                "downloads.cancel_confirm.title",
+                "downloads.cancel_confirm.body",
+                "downloads.cancel_confirm.confirm",
+            )),
+            Self::Remove(_) => Some((
+                "downloads.remove_confirm.title",
+                "downloads.remove_confirm.body",
+                "downloads.remove_confirm.confirm",
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// Message severity for transient feedback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Success,
+    Error,
+}
+
+/// One transient message shown in the navigation bar.
+#[derive(Debug, Clone)]
+pub struct Toast {
+    pub key: String,
+    pub kind: ToastKind,
+    shown_at: Instant,
+}
+
+struct CommandOutcome {
+    success_key: Option<&'static str>,
+    result: Result<(), ApplicationError>,
+    config: Option<Config>,
+}
+
+/// All mutable interface state.
+pub struct ViewModel {
+    screen: Screen,
+    service: Arc<DownloadService>,
+    dispatcher: Arc<CommandDispatcher>,
+    catalog: Arc<dyn TranslationProvider>,
+    locale: String,
+    downloads: Vec<Download>,
+    current_config: Config,
+    draft_config: Config,
+    downloads_dir: PathBuf,
+    events: Receiver<DomainEvent>,
+    outcomes: Receiver<CommandOutcome>,
+    outcome_sender: Sender<CommandOutcome>,
+    scan_sender: Sender<BrowserMessage>,
+    scan_receiver: Receiver<BrowserMessage>,
+    scan_results: Vec<ImageLink>,
+    scan_modal_open: bool,
+    browser_input: String,
+    current_url: String,
+    browser_commands: Vec<BrowserCommand>,
+    confirmation: Option<DownloadAction>,
+    toast: Option<Toast>,
+    webview_failed: bool,
+    context: egui::Context,
+}
+
+impl ViewModel {
+    /// Creates the view model and drains initial state.
+    pub fn new(
+        context: egui::Context,
+        service: Arc<DownloadService>,
+        dispatcher: Arc<CommandDispatcher>,
+        catalog: Arc<dyn TranslationProvider>,
+        config: Config,
+        downloads_dir: PathBuf,
+        events: Receiver<DomainEvent>,
+    ) -> Self {
+        let (outcome_sender, outcomes) = mpsc::channel();
+        let (scan_sender, scan_receiver) = mpsc::channel();
+        let downloads = service.list_downloads().unwrap_or_default();
+        Self {
+            screen: Screen::Browser,
+            service,
+            dispatcher,
+            catalog,
+            locale: config.locale.clone(),
+            downloads,
+            current_config: config.clone(),
+            draft_config: config,
+            downloads_dir,
+            events,
+            outcomes,
+            outcome_sender,
+            scan_sender,
+            scan_receiver,
+            scan_results: Vec::new(),
+            scan_modal_open: false,
+            browser_input: String::new(),
+            current_url: String::new(),
+            browser_commands: Vec::new(),
+            confirmation: None,
+            toast: None,
+            webview_failed: false,
+            context,
+        }
+    }
+
+    /// Translate a catalog key for the selected locale.
+    pub fn t(&self, key: &str) -> String {
+        self.catalog.translate(&self.locale, key)
+    }
+
+    /// Returns the active screen.
+    pub fn screen(&self) -> Screen {
+        self.screen
+    }
+
+    /// Switches screens.
+    pub fn set_screen(&mut self, screen: Screen) {
+        self.screen = screen;
+    }
+
+    /// Returns the current downloads snapshot.
+    pub fn downloads(&self) -> &[Download] {
+        &self.downloads
+    }
+
+    /// Returns the configuration being edited.
+    pub fn draft_config_mut(&mut self) -> &mut Config {
+        &mut self.draft_config
+    }
+
+    /// Returns the configuration currently applied.
+    pub fn current_config(&self) -> &Config {
+        &self.current_config
+    }
+
+    /// Returns the browser address field.
+    pub fn browser_input_mut(&mut self) -> &mut String {
+        &mut self.browser_input
+    }
+
+    /// Returns the last loaded page URL.
+    pub fn current_url(&self) -> &str {
+        &self.current_url
+    }
+
+    /// Returns proposed image links from the last scan.
+    pub fn scan_results(&self) -> &[ImageLink] {
+        &self.scan_results
+    }
+
+    /// Returns true when the scan modal is visible.
+    pub fn scan_modal_open(&self) -> bool {
+        self.scan_modal_open
+    }
+
+    /// Shows or hides the scan results modal.
+    pub fn set_scan_modal_open(&mut self, open: bool) {
+        self.scan_modal_open = open;
+    }
+
+    /// Opens the scan modal and asks the page for a fresh list.
+    pub fn toggle_scan_modal(&mut self) {
+        self.scan_modal_open = !self.scan_modal_open;
+        if self.scan_modal_open {
+            self.browser_commands.push(BrowserCommand::Rescan);
+        }
+    }
+
+    /// Asks the page to report its images again.
+    pub fn rescan_page(&mut self) {
+        self.browser_commands.push(BrowserCommand::Rescan);
+    }
+
+    /// Returns the active confirmation, if any.
+    pub fn confirmation(&self) -> Option<&DownloadAction> {
+        self.confirmation.as_ref()
+    }
+
+    /// Returns and clears the transient message.
+    pub fn toast(&self) -> Option<&Toast> {
+        self.toast.as_ref()
+    }
+
+    /// Returns the sender used by the webview for page messages.
+    pub fn browser_sender(&self) -> Sender<BrowserMessage> {
+        self.scan_sender.clone()
+    }
+
+    /// Returns true when the native webview could not start.
+    pub fn webview_failed(&self) -> bool {
+        self.webview_failed
+    }
+
+    /// Records a webview startup failure and shows feedback.
+    pub fn report_webview_failure(&mut self) {
+        self.webview_failed = true;
+        self.show_toast("browser.webview_unavailable", ToastKind::Error);
+    }
+
+    /// Records a navigation failure and shows feedback.
+    pub fn report_navigation_failure(&mut self) {
+        self.show_toast("browser.navigation_failed", ToastKind::Error);
+    }
+
+    /// Queues a navigation intent for the native webview.
+    pub fn navigate(&mut self) {
+        let Some(url) = normalize_url(&self.browser_input) else {
+            return;
+        };
+        self.browser_input = url.clone();
+        self.current_url = url.clone();
+        self.browser_commands.push(BrowserCommand::Navigate(url));
+    }
+
+    /// Queues a back navigation.
+    pub fn go_back(&mut self) {
+        self.browser_commands.push(BrowserCommand::Back);
+    }
+
+    /// Queues a forward navigation.
+    pub fn go_forward(&mut self) {
+        self.browser_commands.push(BrowserCommand::Forward);
+    }
+
+    /// Queues a reload.
+    pub fn reload(&mut self) {
+        self.browser_commands.push(BrowserCommand::Reload);
+    }
+
+    /// Sends keyboard focus back to the egui window.
+    pub fn focus_parent(&mut self) {
+        self.browser_commands.push(BrowserCommand::FocusParent);
+    }
+
+    /// Takes pending browser intents.
+    pub fn take_browser_commands(&mut self) -> Vec<BrowserCommand> {
+        std::mem::take(&mut self.browser_commands)
+    }
+
+    /// Queues one scan result for download.
+    pub fn download_scan_result(&mut self, link: ImageLink) {
+        let destination = self.destination_for(&link.file_name);
+        self.dispatch(
+            Box::new(QueueDownload::new(link.url, destination)),
+            Some("status.capture_added"),
+            None,
+        );
+    }
+
+    /// Requests a download action, asking for confirmation when destructive.
+    pub fn request_action(&mut self, action: DownloadAction) {
+        if action.confirmation().is_some() {
+            self.confirmation = Some(action);
+        } else {
+            self.perform_action(action);
+        }
+    }
+
+    /// Confirms the pending action.
+    pub fn confirm_action(&mut self) {
+        if let Some(action) = self.confirmation.take() {
+            self.perform_action(action);
+        }
+    }
+
+    /// Dismisses the pending confirmation.
+    pub fn dismiss_confirmation(&mut self) {
+        self.confirmation = None;
+    }
+
+    /// Saves the edited configuration.
+    pub fn save_settings(&mut self) {
+        let config = self.draft_config.clone();
+        self.dispatch(
+            Box::new(SaveSettings::new(config.clone())),
+            Some("settings.saved"),
+            Some(config),
+        );
+    }
+
+    /// Resets the draft to the applied configuration.
+    pub fn reset_draft(&mut self) {
+        self.draft_config = self.current_config.clone();
+    }
+
+    /// Polls events, command outcomes and browser messages.
+    pub fn poll(&mut self) {
+        let mut refresh = false;
+        let events: Vec<DomainEvent> = self.events.try_iter().collect();
+        for event in events {
+            refresh = true;
+            match event {
+                DomainEvent::DownloadCompleted { .. } => {
+                    self.show_toast("downloads.state.completed", ToastKind::Success);
+                }
+                DomainEvent::DownloadFailed { .. } => {
+                    self.show_toast("error.transport", ToastKind::Error);
+                }
+                _ => {}
+            }
+        }
+        if refresh {
+            if let Ok(downloads) = self.service.list_downloads() {
+                self.downloads = downloads;
+            }
+        }
+        let outcomes: Vec<CommandOutcome> = self.outcomes.try_iter().collect();
+        for outcome in outcomes {
+            match outcome.result {
+                Ok(()) => {
+                    if let Some(config) = outcome.config {
+                        self.current_config = config;
+                        self.locale = self.current_config.locale.clone();
+                    }
+                    if let Some(key) = outcome.success_key {
+                        self.show_toast(key, ToastKind::Success);
+                    }
+                }
+                Err(error) => {
+                    let key = error_key(&error);
+                    self.show_toast(key, ToastKind::Error);
+                }
+            }
+        }
+        let messages: Vec<BrowserMessage> = self.scan_receiver.try_iter().collect();
+        for message in messages {
+            match message {
+                BrowserMessage::Loaded(url) => {
+                    self.current_url = url.clone();
+                    self.browser_input = url;
+                }
+                BrowserMessage::Scan(urls) => {
+                    self.scan_results = propose_page_images(urls);
+                    self.show_toast("status.scan_complete", ToastKind::Success);
+                }
+            }
+        }
+        if let Some(toast) = &self.toast {
+            if toast.shown_at.elapsed() > TOAST_LIFETIME {
+                self.toast = None;
+            }
+        }
+        self.context
+            .request_repaint_after(Duration::from_millis(150));
+    }
+
+    fn perform_action(&mut self, action: DownloadAction) {
+        let command: Box<dyn Command> = match action {
+            DownloadAction::Start(id) => Box::new(StartDownload::new(id)),
+            DownloadAction::Pause(id) => Box::new(PauseDownload::new(id)),
+            DownloadAction::Resume(id) => Box::new(ResumeDownload::new(id)),
+            DownloadAction::Cancel(id) => Box::new(CancelDownload::new(id)),
+            DownloadAction::Retry(id) => Box::new(RetryDownload::new(id)),
+            DownloadAction::Remove(id) => Box::new(RemoveDownload::new(id)),
+        };
+        self.dispatch(command, None, None);
+    }
+
+    fn dispatch(
+        &mut self,
+        command: Box<dyn Command>,
+        success_key: Option<&'static str>,
+        config: Option<Config>,
+    ) {
+        let dispatcher = self.dispatcher.clone();
+        let sender = self.outcome_sender.clone();
+        std::thread::spawn(move || {
+            let result = dispatcher.dispatch_boxed(command);
+            let _ = sender.send(CommandOutcome {
+                success_key,
+                result,
+                config,
+            });
+        });
+    }
+
+    fn destination_for(&self, file_name: &str) -> PathBuf {
+        self.downloads_dir.join(sanitize_file_name(file_name))
+    }
+
+    fn show_toast(&mut self, key: &str, kind: ToastKind) {
+        self.toast = Some(Toast {
+            key: key.to_owned(),
+            kind,
+            shown_at: Instant::now(),
+        });
+    }
+}
+
+fn sanitize_file_name(value: &str) -> String {
+    let mut name: String = value
+        .chars()
+        .map(|character| {
+            if matches!(
+                character,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            ) {
+                '_'
+            } else {
+                character
+            }
+        })
+        .collect();
+    name = name.trim().trim_matches('.').to_owned();
+    if name.is_empty() {
+        "download".to_owned()
+    } else {
+        name
+    }
+}
+
+fn error_key(error: &ApplicationError) -> &'static str {
+    match error {
+        ApplicationError::DownloadNotFound => "error.download_not_found",
+        ApplicationError::InvalidUrl(_) => "error.invalid_url",
+        ApplicationError::UnsupportedScheme(_) => "error.unsupported_scheme",
+        ApplicationError::ConcurrencyLimitReached => "error.concurrency_limit",
+        ApplicationError::Domain(_) => "error.invalid_transition",
+        ApplicationError::Transport(_) => "error.transport",
+        ApplicationError::Storage(_) => "error.storage",
+        ApplicationError::Config(_) => "error.config",
+        ApplicationError::LockPoisoned => "error.lock",
+        ApplicationError::UnknownLocale(_) => "error.unknown_locale",
+    }
+}
+
+/// Returns the display name for a download destination.
+pub fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download".to_owned())
+}

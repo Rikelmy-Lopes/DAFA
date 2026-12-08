@@ -1,0 +1,41 @@
+//! Public library surface for the headless core.
+//!
+//! The application crate uses these re-exports and never reaches into
+//! `infrastructure` directly.
+
+pub mod application;
+pub mod domain;
+pub mod infrastructure;
+
+pub use application::commands::cancel_download::CancelDownload;
+pub use application::commands::pause_download::PauseDownload;
+pub use application::commands::queue_download::QueueDownload;
+pub use application::commands::remove_download::RemoveDownload;
+pub use application::commands::resume_download::ResumeDownload;
+pub use application::commands::retry_download::RetryDownload;
+pub use application::commands::save_settings::SaveSettings;
+pub use application::commands::start_download::StartDownload;
+pub use application::commands::{Command, CommandContext};
+pub use application::config::{Config, ConfigError, LogLevel, ThemePreference};
+pub use application::dispatcher::CommandDispatcher;
+pub use application::errors::ApplicationError;
+pub use application::events::DomainEvent;
+pub use application::ports::{
+    Clock, ConfigRepository, DownloadStorage, DownloadTransport, IdGenerator, Logger, StorageError,
+    TransferOutcome, TransferRequest, TranslationProvider, TransportError,
+};
+pub use application::scan::{
+    is_image_url, normalize_url, propose_images, propose_page_images, shorten_url,
+    suggest_file_name, ImageLink,
+};
+pub use application::service::{prefers_dark, DownloadService, ServicePorts};
+pub use application::settings::SettingsService;
+pub use domain::download::{Download, DownloadId, DownloadState};
+pub use domain::errors::DomainError;
+pub use infrastructure::catalog::{Catalog, CatalogError};
+pub use infrastructure::config_repository::JsonConfigRepository;
+pub use infrastructure::logger::{init_logging, LogError, LogGuard, TracingLogger};
+pub use infrastructure::paths::{AppPaths, PathsError};
+pub use infrastructure::storage::FsStorage;
+pub use infrastructure::system::{SystemClock, UuidIdGenerator};
+pub use infrastructure::transport::HttpTransport;

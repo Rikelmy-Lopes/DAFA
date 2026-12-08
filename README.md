@@ -16,7 +16,7 @@ Written in Rust with [eframe](https://github.com/emilk/egui) / [egui](https://gi
 
 ## Status
 
-Early scaffolding. The documents describe the target design; code follows them.
+Early implementation. The workspace builds and tests; see [docs/status.md](docs/status.md) for what is present and what remains.
 
 ## Requirements
 

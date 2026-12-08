@@ -1,0 +1,9 @@
+//! Infrastructure adapters for configuration, logging, i18n, files, network and system services.
+
+pub mod catalog;
+pub mod config_repository;
+pub mod logger;
+pub mod paths;
+pub mod storage;
+pub mod system;
+pub mod transport;

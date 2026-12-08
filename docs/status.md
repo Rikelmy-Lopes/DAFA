@@ -1,41 +1,49 @@
 # Status
 
-Last updated: 2026-12-07
+Last updated: 2026-12-08
 
 ## Summary
 
-This repository contains documentation only. There is no Rust implementation yet: no workspace manifest, crate source, test suite, locale catalog, or build output. The README, `../AGENTS.md` and the other documents here describe the intended design.
+The repository now contains the Rust workspace described by the design documents. Two crates build headlessly: `dafa-core` holds the domain, application and infrastructure layers; `dafa-app` holds the eframe interface, native wry webview and the composition root.
 
 ## Implemented in this repository
 
-- [README.md](../README.md): project overview, feature list, status, build pointers and documentation links.
-- [AGENTS.md](../AGENTS.md): commands, hard rules, conventions, workflow checklists and documentation ownership.
-- [architecture.md](architecture.md): goals, principles, crate and layer split, execution flow, domain model, ports, configuration, storage, logging, i18n, concurrency, errors and extensibility.
-- [ui-design.md](ui-design.md): principles, screens, visual language, states, interaction, accessibility and formatting.
-
-These are documentation deliverables. None of the described runtime behaviour exists yet.
+- Workspace manifest with `crates/core` and `crates/app`.
+- Domain download state machine, progress invariants, queue ordering and concurrency limit.
+- Command pattern: eight commands with stable IDs, a shared context and a dispatcher.
+- Download service with queueing, start, pause, resume, retry, cancel, remove, progress events and synchronous transfer execution on a background thread.
+- Typed errors at every module boundary.
+- Embedded English catalog with English fallback; `locales/en.json`.
+- JSON configuration with defaults, field-level recovery, atomic save and round-trip tests.
+- `AppPaths` for Windows and Linux configuration, log and download locations.
+- Tracing logger with daily rotation, bounded retention and a flush guard.
+- Filesystem storage using sibling `.part` files with resume and atomic publication.
+- HTTP transport with range-based resume and cooperative cancellation.
+- File extension correction on completion, using the response content type or magic bytes, so captured images open in normal viewers.
+- Browser screen, downloads screen and settings screen built from a shared theme module.
+- Native wry webview with page-load detection, image scanning through IPC, a scan-results modal and link capture into the download queue.
+- Unit tests in the same files as the code. No integration tests and no display-dependent tests.
+- `cargo build`, `cargo test`, `cargo fmt --check` and strict clippy pass on the Windows target.
 
 ## Documented but not implemented
 
 | Capability | Where described | Status |
 |---|---|---|
-| Embedded webview browser | [architecture.md](architecture.md), [ui-design.md](ui-design.md) | Not present |
-| Download queue with pause, resume, retry, cancel and remove | [README.md](../README.md), [ui-design.md](ui-design.md) | Not present |
-| Segmented transfers and resume | [README.md](../README.md) | Not present |
-| Command dispatcher and event publication | [architecture.md](architecture.md) | Not present |
-| Config load, defaults, atomic writes and fallback | [architecture.md](architecture.md) | Not present; no config schema yet |
-| Logging with daily rotation and bounded retention | [architecture.md](architecture.md) | Not present |
-| i18n catalogs, embedding and English fallback | [architecture.md](architecture.md) | Not present; no `locales/en.json` |
-| eframe/egui UI with Browser, Downloads and Settings | [ui-design.md](ui-design.md) | Not present |
-| Light/dark theme and theme-owned scales | [ui-design.md](ui-design.md) | Not present |
-| Headless core unit tests | [AGENTS.md](../AGENTS.md) | None |
-| Windows and Linux builds | [AGENTS.md](../AGENTS.md) | Not verified |
+| Segmented (multi-connection) transfers | [architecture.md](architecture.md) | Transport performs one resumable range stream. `segment_count` is stored but not yet split across workers. |
+| Config recovery notice in the interface | [architecture.md](architecture.md) | Malformed files fall back to defaults; the interface does not yet show a recovery banner. |
+| Unsupported config version migration | [architecture.md](architecture.md) | No version field exists yet. |
+| Remaining catalogue keys for future screens | [architecture.md](architecture.md) | Only keys used by the current screens exist. |
+| Linux build verification | [AGENTS.md](../AGENTS.md) | Not run in this environment. |
 
 ## Verification
 
-No build, test, lint or platform check has been run. There is no `Cargo.toml` or source tree to build.
+Commands run in this repository:
 
-## Documentation notes
+```bash
+cargo build --workspace
+cargo test --workspace
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+```
 
-- [README.md](../README.md) says the code follows the documents, but no code exists yet.
-- [README.md](../README.md) refers to release commands that are not in [AGENTS.md](../AGENTS.md).
+All passed on the Windows target with the Rust 1.100 toolchain. GUI behaviour is left to the user as required by [AGENTS.md](../AGENTS.md).

@@ -1,0 +1,116 @@
+//! Embedded translation catalog with English fallback.
+
+use std::collections::BTreeMap;
+
+use thiserror::Error;
+
+use crate::application::ports::TranslationProvider;
+
+const ENGLISH_CATALOG: &str = include_str!("../../../../locales/en.json");
+
+/// Catalog parsing failure.
+#[derive(Debug, Error)]
+pub enum CatalogError {
+    /// The embedded JSON is not a map of strings.
+    #[error("catalog is invalid: {0}")]
+    Invalid(String),
+}
+
+/// Translation catalog embedded at build time.
+pub struct Catalog {
+    locales: BTreeMap<String, BTreeMap<String, String>>,
+    fallback: String,
+}
+
+impl Catalog {
+    /// Parses the embedded English catalog and builds the lookup table.
+    pub fn embedded() -> Result<Self, CatalogError> {
+        let english: BTreeMap<String, String> = serde_json::from_str(ENGLISH_CATALOG)
+            .map_err(|error| CatalogError::Invalid(error.to_string()))?;
+        let mut locales = BTreeMap::new();
+        locales.insert("en".to_owned(), english);
+        Ok(Self {
+            locales,
+            fallback: "en".to_owned(),
+        })
+    }
+
+    /// Returns the fallback locale identifier.
+    pub fn fallback_locale(&self) -> &str {
+        &self.fallback
+    }
+}
+
+impl TranslationProvider for Catalog {
+    fn translate(&self, locale: &str, key: &str) -> String {
+        let selected = self
+            .locales
+            .get(locale)
+            .or_else(|| self.locales.get(&self.fallback));
+        selected
+            .and_then(|catalog| catalog.get(key))
+            .cloned()
+            .unwrap_or_else(|| key.to_owned())
+    }
+
+    fn locales(&self) -> Vec<String> {
+        self.locales.keys().cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn catalog() -> Catalog {
+        Catalog::embedded().expect("catalog")
+    }
+
+    #[test]
+    fn english_key_resolves() {
+        assert_eq!(catalog().translate("en", "app.title"), "DAFA");
+    }
+
+    #[test]
+    fn unknown_locale_falls_back_to_english() {
+        assert_eq!(catalog().translate("de", "app.title"), "DAFA");
+    }
+
+    #[test]
+    fn missing_key_returns_the_key() {
+        assert_eq!(catalog().translate("en", "missing.key"), "missing.key");
+    }
+
+    #[test]
+    fn every_required_screen_key_resolves() {
+        let catalog = catalog();
+        let required = [
+            "nav.browser",
+            "nav.downloads",
+            "nav.settings",
+            "browser.url.label",
+            "browser.scan_results",
+            "downloads.empty.title",
+            "downloads.action.pause",
+            "downloads.action.resume",
+            "downloads.action.cancel",
+            "downloads.action.retry",
+            "downloads.action.remove",
+            "settings.title",
+            "settings.save",
+            "settings.theme",
+            "settings.log_level",
+            "dialog.confirm",
+            "dialog.cancel",
+            "error.generic.title",
+        ];
+        for key in required {
+            assert_ne!(catalog.translate("en", key), key, "missing {key}");
+        }
+    }
+
+    #[test]
+    fn only_english_is_shipped() {
+        assert_eq!(catalog().locales(), vec!["en".to_owned()]);
+    }
+}
