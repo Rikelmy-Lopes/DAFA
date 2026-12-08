@@ -3,66 +3,21 @@
 use std::cell::Cell;
 use std::sync::mpsc::Sender;
 
+use dafa_core::{DiscoveredFile, FileType};
 use eframe::egui;
+use serde::Deserialize;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::{PageLoadEvent, Rect, WebView, WebViewBuilder};
 
+use crate::scanners;
 use crate::viewmodel::BrowserMessage;
 
-const SCAN_SCRIPT: &str = r#"
-(function () {
-  function collect() {
-    var seen = {};
-    var urls = [];
-    function add(value) {
-      if (!value) {
-        return;
-      }
-      var resolved;
-      try {
-        resolved = new URL(value, document.baseURI).href;
-      } catch (error) {
-        return;
-      }
-      if (!/^https?:/i.test(resolved) || seen[resolved]) {
-        return;
-      }
-      seen[resolved] = true;
-      urls.push(resolved);
-    }
-    function addSrcset(value) {
-      if (!value) {
-        return;
-      }
-      value.split(',').forEach(function (part) {
-        add(part.trim().split(/\s+/)[0]);
-      });
-    }
-    var images = document.images || [];
-    for (var index = 0; index < images.length; index += 1) {
-      var image = images[index];
-      add(image.currentSrc);
-      add(image.src);
-      add(image.getAttribute('data-src'));
-      add(image.getAttribute('data-original'));
-      add(image.getAttribute('data-lazy-src'));
-      addSrcset(image.getAttribute('srcset'));
-    }
-    var sources = document.querySelectorAll('source[src], source[srcset]');
-    for (var sourceIndex = 0; sourceIndex < sources.length; sourceIndex += 1) {
-      add(sources[sourceIndex].getAttribute('src'));
-      addSrcset(sources[sourceIndex].getAttribute('srcset'));
-    }
-    return urls;
-  }
-  function report() {
-    window.ipc.postMessage(JSON.stringify(collect()));
-  }
-  window.__dafaScan = report;
-  window.addEventListener('load', report);
-  window.addEventListener('scroll', report, { passive: true });
-})();
-"#;
+#[derive(Debug, Deserialize)]
+struct ScannedItem {
+    #[serde(rename = "type")]
+    file_type: String,
+    url: String,
+}
 
 /// One native child webview owned by the UI thread.
 pub struct BrowserWebView {
@@ -86,10 +41,20 @@ impl BrowserWebView {
             .with_url(initial_url)
             .with_bounds(bounds)
             .with_focused(false)
-            .with_initialization_script(SCAN_SCRIPT)
+            .with_initialization_script(scanners::initialization_script())
             .with_ipc_handler(move |request| {
-                if let Ok(urls) = serde_json::from_str::<Vec<String>>(request.body()) {
-                    let _ = ipc_messages.send(BrowserMessage::Scan(urls));
+                if let Ok(items) = serde_json::from_str::<Vec<ScannedItem>>(request.body()) {
+                    let discovered = items
+                        .into_iter()
+                        .filter_map(|item| {
+                            let file_type = FileType::from_key(&item.file_type)?;
+                            Some(DiscoveredFile {
+                                file_type,
+                                url: item.url,
+                            })
+                        })
+                        .collect();
+                    let _ = ipc_messages.send(BrowserMessage::Scan(discovered));
                 }
             })
             .with_on_page_load_handler(move |event, url| {
@@ -139,10 +104,17 @@ impl BrowserWebView {
         Ok(())
     }
 
-    /// Re-runs the page scan on demand, for pages that lazy-load images.
-    pub fn rescan(&self) -> Result<(), String> {
+    /// Re-runs the page scan on demand, for pages that lazy-load files.
+    pub fn rescan(&self, types: &[String]) -> Result<(), String> {
+        let list = types
+            .iter()
+            .map(|file_type| format!("\"{file_type}\""))
+            .collect::<Vec<_>>()
+            .join(",");
         self.view
-            .evaluate_script("window.__dafaScan && window.__dafaScan();")
+            .evaluate_script(&format!(
+                "window.__dafaScan && window.__dafaScan([{list}]);"
+            ))
             .map_err(|error| error.to_string())
     }
 

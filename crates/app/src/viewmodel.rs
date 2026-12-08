@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dafa_core::{
-    normalize_url, propose_page_images, ApplicationError, CancelDownload, Command,
-    CommandDispatcher, Config, DomainEvent, Download, DownloadId, DownloadService, ImageLink,
+    normalize_url, propose_files, ApplicationError, CancelDownload, Command, CommandDispatcher,
+    Config, DiscoveredFile, DomainEvent, Download, DownloadId, DownloadService, FileLink, FileType,
     PauseDownload, QueueDownload, RemoveDownload, ResumeDownload, RetryDownload, SaveSettings,
-    StartDownload, TranslationProvider,
+    ScanFilter, StartDownload, TranslationProvider,
 };
 use eframe::egui;
 
@@ -30,14 +30,14 @@ pub enum BrowserCommand {
     Back,
     Forward,
     Reload,
-    Rescan,
+    Rescan(Vec<String>),
     FocusParent,
 }
 
 /// Messages from the webview callbacks.
 #[derive(Debug, Clone)]
 pub enum BrowserMessage {
-    Scan(Vec<String>),
+    Scan(Vec<DiscoveredFile>),
     Loaded(String),
 }
 
@@ -108,7 +108,9 @@ pub struct ViewModel {
     outcome_sender: Sender<CommandOutcome>,
     scan_sender: Sender<BrowserMessage>,
     scan_receiver: Receiver<BrowserMessage>,
-    scan_results: Vec<ImageLink>,
+    scan_results: Vec<FileLink>,
+    scan_filter: ScanFilter,
+    scan_filter_open: bool,
     scan_modal_open: bool,
     browser_input: String,
     current_url: String,
@@ -149,6 +151,8 @@ impl ViewModel {
             scan_sender,
             scan_receiver,
             scan_results: Vec::new(),
+            scan_filter: ScanFilter::defaults(),
+            scan_filter_open: false,
             scan_modal_open: false,
             browser_input: String::new(),
             current_url: String::new(),
@@ -200,9 +204,36 @@ impl ViewModel {
         &self.current_url
     }
 
-    /// Returns proposed image links from the last scan.
-    pub fn scan_results(&self) -> &[ImageLink] {
+    /// Returns proposed files from the last scan.
+    pub fn scan_results(&self) -> &[FileLink] {
         &self.scan_results
+    }
+
+    /// Returns the current file-type filter.
+    pub fn scan_filter(&self) -> &ScanFilter {
+        &self.scan_filter
+    }
+
+    /// Returns true when the filter panel is visible.
+    pub fn scan_filter_open(&self) -> bool {
+        self.scan_filter_open
+    }
+
+    /// Shows or hides the file-type filter panel.
+    pub fn toggle_scan_filter(&mut self) {
+        self.scan_filter_open = !self.scan_filter_open;
+    }
+
+    /// Enables or disables one file type and refreshes the results.
+    pub fn set_file_type_enabled(&mut self, file_type: FileType, enabled: bool) {
+        self.scan_filter.set(file_type, enabled);
+        self.apply_scan_filter();
+    }
+
+    /// Enables or disables every file type at once.
+    pub fn set_all_file_types(&mut self, enabled: bool) {
+        self.scan_filter.set_all(enabled);
+        self.apply_scan_filter();
     }
 
     /// Returns true when the scan modal is visible.
@@ -213,19 +244,31 @@ impl ViewModel {
     /// Shows or hides the scan results modal.
     pub fn set_scan_modal_open(&mut self, open: bool) {
         self.scan_modal_open = open;
+        if !open {
+            self.scan_filter_open = false;
+        }
     }
 
     /// Opens the scan modal and asks the page for a fresh list.
     pub fn toggle_scan_modal(&mut self) {
         self.scan_modal_open = !self.scan_modal_open;
         if self.scan_modal_open {
-            self.browser_commands.push(BrowserCommand::Rescan);
+            self.rescan_page();
+        } else {
+            self.scan_filter_open = false;
         }
     }
 
-    /// Asks the page to report its images again.
+    /// Asks the page to report files for the active filter.
     pub fn rescan_page(&mut self) {
-        self.browser_commands.push(BrowserCommand::Rescan);
+        let types = self.scan_filter.enabled_keys();
+        self.browser_commands.push(BrowserCommand::Rescan(types));
+    }
+
+    fn apply_scan_filter(&mut self) {
+        self.scan_results
+            .retain(|link| self.scan_filter.is_enabled(link.file_type));
+        self.rescan_page();
     }
 
     /// Returns the active confirmation, if any.
@@ -295,7 +338,7 @@ impl ViewModel {
     }
 
     /// Queues one scan result for download.
-    pub fn download_scan_result(&mut self, link: ImageLink) {
+    pub fn download_scan_result(&mut self, link: FileLink) {
         let destination = self.destination_for(&link.file_name);
         self.dispatch(
             Box::new(QueueDownload::new(link.url, destination)),
@@ -386,8 +429,8 @@ impl ViewModel {
                     self.current_url = url.clone();
                     self.browser_input = url;
                 }
-                BrowserMessage::Scan(urls) => {
-                    self.scan_results = propose_page_images(urls);
+                BrowserMessage::Scan(files) => {
+                    self.scan_results = propose_files(files, &self.scan_filter);
                     self.show_toast("status.scan_complete", ToastKind::Success);
                 }
             }

@@ -121,7 +121,7 @@ impl DafaApp {
                     BrowserCommand::Back => webview.back(),
                     BrowserCommand::Forward => webview.forward(),
                     BrowserCommand::Reload => webview.reload(),
-                    BrowserCommand::Rescan => webview.rescan(),
+                    BrowserCommand::Rescan(types) => webview.rescan(&types),
                     BrowserCommand::FocusParent => {
                         webview.focus_parent();
                         Ok(())

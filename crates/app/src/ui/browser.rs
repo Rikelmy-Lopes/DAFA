@@ -103,9 +103,10 @@ fn show_scan_modal(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme)
     let title = view_model.t("browser.scan_modal.title");
     let close = view_model.t("browser.scan_modal.close");
     let download = view_model.t("browser.scan_modal.download");
+    let refresh = view_model.t("browser.scan_modal.refresh");
+    let filter = view_model.t("scan.filter");
     let empty_title = view_model.t("browser.scan_empty.title");
     let empty_body = view_model.t("browser.scan_empty.body");
-    let results = view_model.scan_results().to_vec();
     let mut open = true;
 
     egui::Window::new(title)
@@ -115,6 +116,19 @@ fn show_scan_modal(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .default_width(620.0)
         .show(ui.ctx(), |ui| {
+            ui.horizontal(|ui| {
+                if ui.button(filter).clicked() {
+                    view_model.toggle_scan_filter();
+                }
+                if ui.button(refresh).clicked() {
+                    view_model.rescan_page();
+                }
+            });
+            if view_model.scan_filter_open() {
+                show_filter_panel(ui, view_model, theme);
+            }
+            ui.separator();
+            let results = view_model.scan_results().to_vec();
             if results.is_empty() {
                 ui.label(RichText::new(empty_title).strong());
                 ui.label(RichText::new(empty_body).color(theme.palette.muted));
@@ -124,6 +138,11 @@ fn show_scan_modal(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme)
                     .show(ui, |ui| {
                         for link in &results {
                             ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(view_model.t(link.file_type.label_key()))
+                                        .color(theme.palette.muted)
+                                        .small(),
+                                );
                                 let short = shorten_url(&link.url, 48);
                                 ui.add(
                                     egui::Label::new(
@@ -148,15 +167,36 @@ fn show_scan_modal(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme)
             if ui.button(close).clicked() {
                 view_model.set_scan_modal_open(false);
             }
-            if ui
-                .button(view_model.t("browser.scan_modal.refresh"))
-                .clicked()
-            {
-                view_model.rescan_page();
-            }
         });
 
     if !open {
         view_model.set_scan_modal_open(false);
     }
+}
+
+fn show_filter_panel(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
+    egui::Frame::new()
+        .fill(theme.palette.background)
+        .stroke(egui::Stroke::new(theme.shape.border, theme.palette.border))
+        .corner_radius(egui::CornerRadius::same(theme.shape.corner))
+        .inner_margin(theme.spacing.sm)
+        .show(ui, |ui| {
+            let mut all = view_model.scan_filter().all_enabled();
+            if ui
+                .checkbox(&mut all, view_model.t("scan.filter.all"))
+                .changed()
+            {
+                view_model.set_all_file_types(all);
+            }
+            for file_type in dafa_core::FileType::ALL {
+                let mut enabled = view_model.scan_filter().is_enabled(file_type);
+                let mut label = view_model.t(file_type.label_key());
+                if !file_type.is_available() {
+                    label = format!("{label} ({})", view_model.t("scan.type.coming_soon"));
+                }
+                if ui.checkbox(&mut enabled, label).changed() {
+                    view_model.set_file_type_enabled(file_type, enabled);
+                }
+            }
+        });
 }

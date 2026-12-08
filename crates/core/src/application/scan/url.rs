@@ -1,0 +1,182 @@
+//! Address and display helpers shared by the browser UI.
+
+use url::Url;
+
+/// Accepts a bare host such as `google.com` by adding the default scheme.
+///
+/// Absolute URLs and non-web schemes are returned unchanged. Empty input
+/// returns `None`.
+pub fn normalize_url(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for scheme in ["http://", "https://"] {
+        if lower.starts_with(scheme) {
+            return Some(trimmed.to_owned());
+        }
+    }
+    for (prefix, scheme) in [("http:", "http"), ("https:", "https")] {
+        if lower.starts_with(prefix) {
+            let rest = trimmed[prefix.len()..].trim_start_matches('/');
+            return Some(format!("{scheme}://{rest}"));
+        }
+    }
+    for prefix in [
+        "about:",
+        "data:",
+        "mailto:",
+        "file:",
+        "blob:",
+        "view-source:",
+        "javascript:",
+    ] {
+        if lower.starts_with(prefix) {
+            return Some(trimmed.to_owned());
+        }
+    }
+    let host = trimmed.split('/').next().unwrap_or(trimmed);
+    let scheme = if is_local_host(host) { "http" } else { "https" };
+    Some(format!("{scheme}://{trimmed}"))
+}
+
+fn is_local_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    host == "localhost"
+        || host.starts_with("localhost:")
+        || host.starts_with("127.")
+        || host.starts_with("[::1]")
+}
+
+/// Returns a safe file name suggested by the URL path.
+pub fn suggest_file_name(value: &str) -> String {
+    let Ok(url) = Url::parse(value) else {
+        return "download".to_owned();
+    };
+    let Some(segment) = last_path_segment(&url) else {
+        return "download".to_owned();
+    };
+    if segment == "." || segment == ".." {
+        return "download".to_owned();
+    }
+    segment.to_owned()
+}
+
+/// Shortens a URL in the middle without changing its identity.
+pub fn shorten_url(value: &str, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars || max_chars < 5 {
+        return value.to_owned();
+    }
+    let keep = max_chars - 3;
+    let head_len = keep / 2;
+    let tail_len = keep - head_len;
+    let head: String = value.chars().take(head_len).collect();
+    let tail: String = value
+        .chars()
+        .rev()
+        .take(tail_len)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("{head}...{tail}")
+}
+
+/// Returns the trimmed last path segment when it is not empty.
+pub(crate) fn last_path_segment(url: &Url) -> Option<&str> {
+    url.path_segments()?
+        .next_back()
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+}
+
+/// Stable 32-bit hash used to name files whose URL has no useful segment.
+pub(crate) fn stable_hash(value: &str) -> u32 {
+    let mut hash: u32 = 2_166_136_261;
+    for byte in value.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suggested_file_name_comes_from_the_path() {
+        assert_eq!(
+            suggest_file_name("https://example.test/images/cat.png?size=2"),
+            "cat.png"
+        );
+    }
+
+    #[test]
+    fn suggested_file_name_has_a_fallback() {
+        assert_eq!(suggest_file_name("https://example.test/"), "download");
+        assert_eq!(suggest_file_name("not a url"), "download");
+    }
+
+    #[test]
+    fn short_urls_are_unchanged() {
+        assert_eq!(shorten_url("https://a.test", 60), "https://a.test");
+    }
+
+    #[test]
+    fn long_urls_keep_both_ends() {
+        let shortened = shorten_url("https://example.test/very/long/path/image.png", 20);
+
+        assert_eq!(shortened.chars().count(), 20);
+        assert!(shortened.starts_with("https://"));
+        assert!(shortened.ends_with(".png"));
+        assert!(shortened.contains("..."));
+    }
+
+    #[test]
+    fn bare_hosts_get_https() {
+        assert_eq!(
+            normalize_url("google.com"),
+            Some("https://google.com".to_owned())
+        );
+        assert_eq!(
+            normalize_url("  www.example.test/path  "),
+            Some("https://www.example.test/path".to_owned())
+        );
+        assert_eq!(
+            normalize_url("localhost:8080"),
+            Some("http://localhost:8080".to_owned())
+        );
+    }
+
+    #[test]
+    fn absolute_urls_are_unchanged() {
+        assert_eq!(
+            normalize_url("https://example.test/a"),
+            Some("https://example.test/a".to_owned())
+        );
+        assert_eq!(
+            normalize_url("http://example.test/a"),
+            Some("http://example.test/a".to_owned())
+        );
+    }
+
+    #[test]
+    fn missing_slashes_are_repaired() {
+        assert_eq!(
+            normalize_url("https:example.test"),
+            Some("https://example.test".to_owned())
+        );
+    }
+
+    #[test]
+    fn non_web_schemes_are_kept() {
+        assert_eq!(normalize_url("about:blank"), Some("about:blank".to_owned()));
+    }
+
+    #[test]
+    fn empty_address_has_no_target() {
+        assert_eq!(normalize_url("   "), None);
+    }
+}

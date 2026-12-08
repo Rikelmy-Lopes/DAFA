@@ -20,9 +20,10 @@ Each screen owns one purpose and does not embed another screen's business rules.
 ## Embedded browser
 
 - **Any URL loads.** The embedded webview navigates to any URL the user enters. No allowlist blocks navigation.
-- **Capture follows page load.** When navigation finishes, the app scans the whole loaded page, for file links and offers them to the download queue.
-- **Images first.** The scan detects image files only. Wider file types arrive later as a documented extension, not as behaviour the browser screen assumes.
-- **Results live behind one button.** The browser shows a single scan-results button. Clicking it opens a modal that lists every image found, with a download button beside each entry.
+- **Capture follows page load.** When navigation finishes, the app scans the loaded page for file links and offers them to the download queue.
+- **Scanners are modular.** Each file type has its own page scanner behind one shared contract. Images ship first; videos, audio, documents and compressed files plug in without changing existing scanners.
+- **Filter by type.** The scan dialog has a filter control with one checkbox per file type plus an All option. All checkboxes stay in sync with the current selection. Only types with an implemented scanner produce results; the remaining types are marked as coming soon.
+- **Results live behind one button.** The browser shows a single scan-results button. Clicking it opens a modal that lists every discovered file with its type, its shortened URL and a download button.
 
 Scan results are proposals, never automatic downloads. The user chooses which links to queue.
 

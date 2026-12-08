@@ -898,6 +898,7 @@ version = "0.1.0"
 dependencies = [
  "dafa-core",
  "eframe",
+ "serde",
  "serde_json",
  "tempfile",
  "tracing",
