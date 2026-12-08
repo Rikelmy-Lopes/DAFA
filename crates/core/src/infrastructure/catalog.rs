@@ -99,6 +99,7 @@ mod tests {
             "downloads.action.cancel",
             "downloads.action.retry",
             "downloads.action.remove",
+            "downloads.elapsed",
             "settings.title",
             "settings.save",
             "settings.theme",

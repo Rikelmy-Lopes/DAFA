@@ -4,9 +4,28 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use crate::application::ports::{DownloadStorage, StorageError};
+use crate::application::ports::{DownloadStorage, PartialWriter, StorageError};
 
 const PARTIAL_SUFFIX: &str = ".part";
+
+/// Open append handle for one partial file.
+struct FsPartialWriter {
+    file: std::fs::File,
+}
+
+impl PartialWriter for FsPartialWriter {
+    fn append(&mut self, bytes: &[u8]) -> Result<(), StorageError> {
+        self.file
+            .write_all(bytes)
+            .map_err(|error| StorageError::Io(error.to_string()))
+    }
+
+    fn finish(mut self: Box<Self>) -> Result<(), StorageError> {
+        self.file
+            .flush()
+            .map_err(|error| StorageError::Io(error.to_string()))
+    }
+}
 
 /// Filesystem storage that writes to a sibling `.part` file.
 #[derive(Debug, Clone, Copy, Default)]
@@ -43,19 +62,17 @@ impl DownloadStorage for FsStorage {
         }
     }
 
-    fn append(&self, destination: &Path, bytes: &[u8]) -> Result<(), StorageError> {
+    fn open_writer(&self, destination: &Path) -> Result<Box<dyn PartialWriter>, StorageError> {
         let partial = Self::partial_path(destination)?;
         if let Some(parent) = partial.parent() {
             fs::create_dir_all(parent).map_err(|error| StorageError::Io(error.to_string()))?;
         }
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(partial)
             .map_err(|error| StorageError::Io(error.to_string()))?;
-        file.write_all(bytes)
-            .map_err(|error| StorageError::Io(error.to_string()))?;
-        Ok(())
+        Ok(Box::new(FsPartialWriter { file }))
     }
 
     fn finalize(&self, destination: &Path) -> Result<(), StorageError> {
@@ -104,14 +121,20 @@ impl DownloadStorage for FsStorage {
 mod tests {
     use super::*;
 
+    fn append(storage: &FsStorage, destination: &Path, bytes: &[u8]) {
+        let mut writer = storage.open_writer(destination).expect("open writer");
+        writer.append(bytes).expect("append");
+        writer.finish().expect("finish");
+    }
+
     #[test]
     fn append_prepare_and_publish() {
         let directory = tempfile::tempdir().expect("tempdir");
         let destination = directory.path().join("file.bin");
         let storage = FsStorage;
 
-        storage.append(&destination, b"hello ").expect("append");
-        storage.append(&destination, b"world").expect("append");
+        append(&storage, &destination, b"hello ");
+        append(&storage, &destination, b"world");
         assert_eq!(storage.existing_len(&destination).expect("len"), 11);
         storage.finalize(&destination).expect("finalize");
 
@@ -122,11 +145,26 @@ mod tests {
     }
 
     #[test]
+    fn one_writer_appends_multiple_chunks() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("file.bin");
+        let storage = FsStorage;
+        let mut writer = storage.open_writer(&destination).expect("open writer");
+
+        writer.append(b"hello ").expect("first");
+        writer.append(b"world").expect("second");
+        writer.finish().expect("finish");
+
+        let partial = FsStorage::partial_path(&destination).expect("partial");
+        assert_eq!(fs::read(partial).expect("read"), b"hello world");
+    }
+
+    #[test]
     fn discard_removes_partial_and_final_files() {
         let directory = tempfile::tempdir().expect("tempdir");
         let destination = directory.path().join("file.bin");
         let storage = FsStorage;
-        storage.append(&destination, b"data").expect("append");
+        append(&storage, &destination, b"data");
         storage.finalize(&destination).expect("finalize");
 
         storage.discard(&destination).expect("discard");

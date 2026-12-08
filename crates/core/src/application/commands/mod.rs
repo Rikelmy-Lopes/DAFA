@@ -44,7 +44,7 @@ pub(crate) mod test_support {
     use crate::application::events::DomainEvent;
     use crate::application::ports::{
         Clock, ConfigRepository, DownloadStorage, DownloadTransport, IdGenerator, Logger,
-        StorageError, TransferOutcome, TransferRequest, TransportError,
+        PartialWriter, StorageError, TransferOutcome, TransferRequest, TransportError,
     };
     use crate::application::service::{DownloadService, ServicePorts};
     use crate::application::settings::SettingsService;
@@ -111,6 +111,18 @@ pub(crate) mod test_support {
         }
     }
 
+    pub(crate) struct MemoryWriter;
+
+    impl PartialWriter for MemoryWriter {
+        fn append(&mut self, _bytes: &[u8]) -> Result<(), StorageError> {
+            Ok(())
+        }
+
+        fn finish(self: Box<Self>) -> Result<(), StorageError> {
+            Ok(())
+        }
+    }
+
     #[derive(Default)]
     pub(crate) struct MemoryStorage {
         pub(crate) discarded: Mutex<Vec<PathBuf>>,
@@ -127,8 +139,8 @@ pub(crate) mod test_support {
             Ok(())
         }
 
-        fn append(&self, _destination: &Path, _bytes: &[u8]) -> Result<(), StorageError> {
-            Ok(())
+        fn open_writer(&self, _destination: &Path) -> Result<Box<dyn PartialWriter>, StorageError> {
+            Ok(Box::new(MemoryWriter))
         }
 
         fn finalize(&self, destination: &Path) -> Result<(), StorageError> {

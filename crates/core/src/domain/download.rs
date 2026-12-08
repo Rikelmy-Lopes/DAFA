@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
 
 use crate::domain::errors::DomainError;
 
@@ -75,6 +76,8 @@ pub struct Download {
     downloaded: u64,
     total: Option<u64>,
     last_error: Option<String>,
+    elapsed: Duration,
+    active_since: Option<SystemTime>,
 }
 
 impl Download {
@@ -96,6 +99,8 @@ impl Download {
             downloaded: 0,
             total: None,
             last_error: None,
+            elapsed: Duration::ZERO,
+            active_since: None,
         })
     }
 
@@ -132,6 +137,27 @@ impl Download {
     /// Returns the total size when the server reports it.
     pub fn total(&self) -> Option<u64> {
         self.total
+    }
+
+    /// Starts measuring transfer time at `now`.
+    pub fn begin_timing(&mut self, now: SystemTime) {
+        self.active_since = Some(now);
+    }
+
+    /// Stops measuring transfer time and adds it to the accumulated total.
+    pub fn stop_timing(&mut self, now: SystemTime) {
+        let Some(since) = self.active_since.take() else {
+            return;
+        };
+        self.elapsed += now.duration_since(since).unwrap_or(Duration::ZERO);
+    }
+
+    /// Returns the transfer time accumulated so far, including the active run.
+    pub fn elapsed(&self, now: SystemTime) -> Duration {
+        match self.active_since {
+            Some(since) => self.elapsed + now.duration_since(since).unwrap_or(Duration::ZERO),
+            None => self.elapsed,
+        }
     }
 
     /// Returns the last failure message.
@@ -194,6 +220,8 @@ impl Download {
     pub fn requeue(&mut self) -> Result<(), DomainError> {
         self.transition(DownloadState::Queued)?;
         self.last_error = None;
+        self.elapsed = Duration::ZERO;
+        self.active_since = None;
         Ok(())
     }
 
@@ -331,5 +359,56 @@ mod tests {
         download.set_destination(PathBuf::from("file.jpg"));
 
         assert_eq!(download.destination(), Path::new("file.jpg"));
+    }
+
+    #[test]
+    fn elapsed_time_grows_while_timing_is_active() {
+        let mut download = download();
+        let start = SystemTime::UNIX_EPOCH;
+        download.begin_timing(start);
+
+        assert_eq!(
+            download.elapsed(start + Duration::from_secs(5)),
+            Duration::from_secs(5)
+        );
+    }
+
+    #[test]
+    fn paused_download_keeps_its_elapsed_time() {
+        let mut download = download();
+        let start = SystemTime::UNIX_EPOCH;
+        download.begin_timing(start);
+        download.stop_timing(start + Duration::from_secs(5));
+
+        assert_eq!(
+            download.elapsed(start + Duration::from_secs(60)),
+            Duration::from_secs(5)
+        );
+    }
+
+    #[test]
+    fn resumed_download_continues_accumulating_time() {
+        let mut download = download();
+        let start = SystemTime::UNIX_EPOCH;
+        download.begin_timing(start);
+        download.stop_timing(start + Duration::from_secs(5));
+        download.begin_timing(start + Duration::from_secs(10));
+
+        assert_eq!(
+            download.elapsed(start + Duration::from_secs(12)),
+            Duration::from_secs(7)
+        );
+    }
+
+    #[test]
+    fn requeue_resets_the_elapsed_time() {
+        let mut download = download();
+        download.start().expect("start");
+        download.begin_timing(SystemTime::UNIX_EPOCH);
+        download.fail("network").expect("fail");
+
+        download.requeue().expect("requeue");
+
+        assert_eq!(download.elapsed(SystemTime::UNIX_EPOCH), Duration::ZERO);
     }
 }

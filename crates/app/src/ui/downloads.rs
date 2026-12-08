@@ -1,6 +1,6 @@
 //! Downloads screen: queue rows, progress and lifecycle actions.
 
-use dafa_core::{format_progress_with_unknown, Download, DownloadState};
+use dafa_core::{format_elapsed, format_progress_with_unknown, Download, DownloadState};
 use eframe::egui::{self, RichText};
 
 use crate::theme::Theme;
@@ -79,6 +79,7 @@ fn show_row(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme, downlo
                     .desired_width(ui.available_width())
                     .text(progress_text),
             );
+            show_elapsed(ui, view_model, theme, download);
             if let Some(error) = download.last_error() {
                 ui.add_space(theme.spacing.xs);
                 ui.label(
@@ -90,6 +91,17 @@ fn show_row(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme, downlo
             show_actions(ui, view_model, theme, download);
         });
     ui.add_space(theme.spacing.sm);
+}
+
+fn show_elapsed(ui: &mut egui::Ui, view_model: &ViewModel, theme: &Theme, download: &Download) {
+    if download.state() == DownloadState::Queued {
+        return;
+    }
+    let elapsed = format_elapsed(download.elapsed(view_model.now()));
+    ui.label(
+        RichText::new(format!("{} {}", view_model.t("downloads.elapsed"), elapsed))
+            .color(theme.palette.muted),
+    );
 }
 
 fn show_actions(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme, download: &Download) {

@@ -2,6 +2,7 @@
 
 use std::io::Read;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use reqwest::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use reqwest::StatusCode;
@@ -11,7 +12,35 @@ use crate::application::ports::{
     DownloadStorage, DownloadTransport, TransferOutcome, TransferRequest, TransportError,
 };
 
-const CHUNK_SIZE: usize = 64 * 1024;
+const CHUNK_SIZE: usize = 256 * 1024;
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Limits how often transfer progress is reported.
+struct ProgressThrottle {
+    interval: Duration,
+    last: Option<Instant>,
+}
+
+impl ProgressThrottle {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last: None,
+        }
+    }
+
+    fn ready(&mut self, now: Instant) -> bool {
+        let elapsed = self
+            .last
+            .map(|last| now.duration_since(last))
+            .unwrap_or(self.interval);
+        if elapsed < self.interval {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+}
 
 /// HTTP adapter using one resumable stream.
 pub struct HttpTransport {
@@ -79,6 +108,11 @@ impl DownloadTransport for HttpTransport {
             .and_then(content_type_extension)
             .map(str::to_owned);
         let mut buffer = vec![0_u8; CHUNK_SIZE];
+        let mut writer = self
+            .storage
+            .open_writer(&request.destination)
+            .map_err(transport_storage)?;
+        let mut throttle = ProgressThrottle::new(PROGRESS_INTERVAL);
         loop {
             if cancelled() {
                 return Err(TransportError::Cancelled);
@@ -92,12 +126,14 @@ impl DownloadTransport for HttpTransport {
             if extension.is_none() {
                 extension = sniff_image_extension(&buffer[..read]).map(str::to_owned);
             }
-            self.storage
-                .append(&request.destination, &buffer[..read])
-                .map_err(transport_storage)?;
+            writer.append(&buffer[..read]).map_err(transport_storage)?;
             offset += read as u64;
-            on_progress(offset, total);
+            if throttle.ready(Instant::now()) {
+                on_progress(offset, total);
+            }
         }
+        writer.finish().map_err(transport_storage)?;
+        on_progress(offset, total);
         status = response.status();
         if status == StatusCode::PARTIAL_CONTENT || status.is_success() {
             self.storage
@@ -158,5 +194,15 @@ mod tests {
     #[test]
     fn malformed_content_range_is_ignored() {
         assert_eq!(parse_content_range_total("bytes 0-99/*"), None);
+    }
+
+    #[test]
+    fn progress_throttle_limits_reports_to_the_interval() {
+        let start = Instant::now();
+        let mut throttle = ProgressThrottle::new(Duration::from_millis(100));
+
+        assert!(throttle.ready(start));
+        assert!(!throttle.ready(start + Duration::from_millis(50)));
+        assert!(throttle.ready(start + Duration::from_millis(100)));
     }
 }

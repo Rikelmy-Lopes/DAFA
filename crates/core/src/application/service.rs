@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::SystemTime;
 
 use url::Url;
 
@@ -100,6 +101,11 @@ impl DownloadService {
             .map_err(|_| ApplicationError::LockPoisoned)
     }
 
+    /// Returns the current time from the injected clock.
+    pub fn now(&self) -> SystemTime {
+        self.inner.ports.clock.now()
+    }
+
     /// Applies validated configuration to live behaviour.
     pub fn apply_config(&self, config: &Config) -> Result<(), ApplicationError> {
         config.validate()?;
@@ -167,6 +173,7 @@ impl DownloadService {
     /// Starts a queued download and runs its transfer to completion.
     pub fn start(&self, id: &DownloadId) -> Result<(), ApplicationError> {
         let flag = Arc::new(AtomicBool::new(false));
+        let now = self.now();
         {
             let mut state = self.state()?;
             let limit = state.queue.max_concurrent();
@@ -183,6 +190,7 @@ impl DownloadService {
                 .get_mut(id)
                 .ok_or(ApplicationError::DownloadNotFound)?;
             download.start()?;
+            download.begin_timing(now);
         }
         self.cancellations()?.insert(id.clone(), flag.clone());
         self.emit(DomainEvent::DownloadStarted { id: id.clone() });
@@ -192,12 +200,14 @@ impl DownloadService {
     /// Pauses a running download.
     pub fn pause(&self, id: &DownloadId) -> Result<(), ApplicationError> {
         self.cancel_flag(id)?.store(true, Ordering::SeqCst);
+        let now = self.now();
         let mut state = self.state()?;
         let download = state
             .downloads
             .get_mut(id)
             .ok_or(ApplicationError::DownloadNotFound)?;
         download.pause()?;
+        download.stop_timing(now);
         drop(state);
         self.emit(DomainEvent::DownloadPaused { id: id.clone() });
         Ok(())
@@ -206,6 +216,7 @@ impl DownloadService {
     /// Resumes a paused download.
     pub fn resume(&self, id: &DownloadId) -> Result<(), ApplicationError> {
         let flag = Arc::new(AtomicBool::new(false));
+        let now = self.now();
         {
             let mut state = self.state()?;
             let download = state
@@ -213,6 +224,7 @@ impl DownloadService {
                 .get_mut(id)
                 .ok_or(ApplicationError::DownloadNotFound)?;
             download.resume()?;
+            download.begin_timing(now);
         }
         self.cancellations()?.insert(id.clone(), flag.clone());
         self.emit(DomainEvent::DownloadResumed { id: id.clone() });
@@ -221,6 +233,7 @@ impl DownloadService {
 
     /// Cancels a download and removes partial data once it is safe.
     pub fn cancel(&self, id: &DownloadId) -> Result<(), ApplicationError> {
+        let now = self.now();
         let was_running = {
             let mut state = self.state()?;
             let download = state
@@ -229,6 +242,7 @@ impl DownloadService {
                 .ok_or(ApplicationError::DownloadNotFound)?;
             let running = download.state() == DownloadState::Running;
             download.cancel()?;
+            download.stop_timing(now);
             running
         };
         if let Ok(flag) = self.cancel_flag(id) {
@@ -390,6 +404,7 @@ impl DownloadService {
         downloaded: u64,
         total: Option<u64>,
     ) -> Result<(), ApplicationError> {
+        let now = self.now();
         {
             let mut state = self.state()?;
             let download = state
@@ -400,6 +415,7 @@ impl DownloadService {
                 return Ok(());
             }
             download.record_progress(downloaded, total)?;
+            download.stop_timing(now);
             download.set_destination(destination.to_path_buf());
             download.complete()?;
         }
@@ -410,6 +426,7 @@ impl DownloadService {
     }
 
     fn finish_failed(&self, id: &DownloadId, message: String) -> Result<(), ApplicationError> {
+        let now = self.now();
         {
             let mut state = self.state()?;
             let Some(download) = state.downloads.get_mut(id) else {
@@ -418,6 +435,7 @@ impl DownloadService {
             if download.state() != DownloadState::Running {
                 return Ok(());
             }
+            download.stop_timing(now);
             download.fail(message.clone())?;
         }
         self.inner.ports.logger.error("download failed");

@@ -1,5 +1,7 @@
 //! Pure formatting rules for download progress.
 
+use std::time::Duration;
+
 const UNITS: [&str; 7] = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
 
 /// Formats a byte count with two decimal places.
@@ -37,6 +39,19 @@ pub fn format_progress_with_unknown(
         .floor()
         .clamp(0.0, 100.0) as u64;
     format!("{percentage}% | {downloaded_text}/{total_text}")
+}
+
+/// Formats a transfer duration as `M:SS`, or `H:MM:SS` past one hour.
+pub fn format_elapsed(elapsed: Duration) -> String {
+    let total = elapsed.as_secs();
+    let hours = total / 3600;
+    let minutes = (total % 3600) / 60;
+    let seconds = total % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
 }
 
 #[cfg(test)]
@@ -102,5 +117,16 @@ mod tests {
             format_progress(1024 * 1024, Some(1024 * 1024 - 1)),
             "100% | 1.00MB/1024.00KB"
         );
+    }
+
+    #[test]
+    fn formats_elapsed_time_as_minutes_and_seconds() {
+        assert_eq!(format_elapsed(Duration::ZERO), "0:00");
+        assert_eq!(format_elapsed(Duration::from_secs(65)), "1:05");
+    }
+
+    #[test]
+    fn formats_elapsed_time_with_hours() {
+        assert_eq!(format_elapsed(Duration::from_secs(3661)), "1:01:01");
     }
 }

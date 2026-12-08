@@ -66,14 +66,22 @@ pub struct TransferOutcome {
     pub extension: Option<String>,
 }
 
+/// Open handle that appends to a partial file without reopening it.
+pub trait PartialWriter {
+    /// Appends bytes at the end of the partial file.
+    fn append(&mut self, bytes: &[u8]) -> Result<(), StorageError>;
+    /// Flushes buffered bytes and releases the file.
+    fn finish(self: Box<Self>) -> Result<(), StorageError>;
+}
+
 /// Partial-file management used by transfers.
 pub trait DownloadStorage: Send + Sync {
     /// Returns the number of bytes already present in the partial file.
     fn existing_len(&self, destination: &Path) -> Result<u64, StorageError>;
     /// Removes a stale partial file before a new transfer starts.
     fn reset(&self, destination: &Path) -> Result<(), StorageError>;
-    /// Appends bytes to the partial file.
-    fn append(&self, destination: &Path, bytes: &[u8]) -> Result<(), StorageError>;
+    /// Opens the partial file for appending, creating it when missing.
+    fn open_writer(&self, destination: &Path) -> Result<Box<dyn PartialWriter>, StorageError>;
     /// Publishes the partial file at the destination path.
     fn finalize(&self, destination: &Path) -> Result<(), StorageError>;
     /// Deletes the partial file and any published destination.

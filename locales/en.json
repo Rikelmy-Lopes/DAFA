@@ -55,6 +55,7 @@
   "downloads.state.cancelled": "Cancelled",
   "downloads.progress.unknown": "Size unknown",
   "downloads.progress.percent": "Progress",
+  "downloads.elapsed": "Elapsed",
   "downloads.error": "Last error",
   "downloads.cancel_confirm.title": "Cancel download",
   "downloads.cancel_confirm.body": "Partial data will be deleted. Cancel this download?",

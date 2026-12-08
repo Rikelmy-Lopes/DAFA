@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use dafa_core::{
     normalize_url, propose_files, suggest_file_name, ApplicationError, CancelDownload, Command,
@@ -187,6 +187,11 @@ impl ViewModel {
     /// Returns the current downloads snapshot.
     pub fn downloads(&self) -> &[Download] {
         &self.downloads
+    }
+
+    /// Returns the current time from the service clock.
+    pub fn now(&self) -> SystemTime {
+        self.service.now()
     }
 
     /// Returns the configuration being edited.
