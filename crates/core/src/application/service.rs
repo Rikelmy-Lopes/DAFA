@@ -186,6 +186,18 @@ impl DownloadService {
         ))
     }
 
+    /// Returns the source size when the server reports it, without downloading the body.
+    pub fn probe_size(&self, url: &str) -> Result<Option<u64>, ApplicationError> {
+        let parsed =
+            Url::parse(url).map_err(|error| ApplicationError::InvalidUrl(error.to_string()))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(ApplicationError::UnsupportedScheme(
+                parsed.scheme().to_owned(),
+            ));
+        }
+        Ok(self.inner.ports.transport.probe_size(parsed.as_str())?)
+    }
+
     /// Starts a queued download and runs its transfer to completion.
     pub fn start(&self, id: &DownloadId) -> Result<(), ApplicationError> {
         let flag = Arc::new(AtomicBool::new(false));

@@ -42,6 +42,13 @@ pub trait DownloadTransport: Send + Sync {
         on_progress: &mut dyn FnMut(u64, Option<u64>),
         cancelled: &dyn Fn() -> bool,
     ) -> Result<TransferOutcome, TransportError>;
+
+    /// Returns the source size when the server reports it, without downloading the body.
+    ///
+    /// Adapters that cannot probe a size return `None`; the caller treats it as unknown.
+    fn probe_size(&self, _url: &str) -> Result<Option<u64>, TransportError> {
+        Ok(None)
+    }
 }
 
 /// Everything a transport needs to perform one transfer.

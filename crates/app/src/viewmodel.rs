@@ -42,6 +42,7 @@ pub enum BrowserCommand {
 pub enum BrowserMessage {
     Scan(Vec<DiscoveredFile>),
     DownloadRequested(String),
+    SizeProbed { url: String, size: u64 },
     Loaded(String),
     LoadStarted,
 }
@@ -368,13 +369,31 @@ impl ViewModel {
     /// Opens the confirmation dialog for one captured download URL.
     pub fn download_url(&mut self, url: String) {
         let file_name = suggest_file_name(&url);
-        let mut prompt = DownloadPrompt::new(url, file_name, None, &self.downloads_dir);
+        let prompt = DownloadPrompt::new(url, file_name, None, &self.downloads_dir);
+        self.open_download_prompt(prompt);
+    }
+
+    /// Opens the dialog, resolves a free destination and starts the size probe.
+    fn open_download_prompt(&mut self, mut prompt: DownloadPrompt) {
         match self.service.available_destination(&prompt.destination()) {
             Ok(destination) => prompt.set_destination_path(destination),
             Err(error) => self.show_toast(error_key(&error), ToastKind::Error),
         }
+        let url = prompt.url.clone();
         self.pending_download = Some(prompt);
         self.dialog_focus = true;
+        self.request_size_probe(url);
+    }
+
+    /// Probes the source size in the background so the dialog never blocks.
+    fn request_size_probe(&self, url: String) {
+        let service = Arc::clone(&self.service);
+        let sender = self.scan_sender.clone();
+        std::thread::spawn(move || {
+            if let Ok(Some(size)) = service.probe_size(&url) {
+                let _ = sender.send(BrowserMessage::SizeProbed { url, size });
+            }
+        });
     }
 
     /// Returns true once after the dialog opens, to request keyboard focus.
@@ -453,8 +472,7 @@ impl ViewModel {
     /// starts.
     pub fn download_scan_result(&mut self, link: FileLink) {
         let prompt = DownloadPrompt::from_file_link(&link, &self.downloads_dir);
-        self.pending_download = Some(prompt);
-        self.dialog_focus = true;
+        self.open_download_prompt(prompt);
     }
 
     /// Requests a download action, asking for confirmation when destructive.
@@ -550,6 +568,11 @@ impl ViewModel {
                 }
                 BrowserMessage::DownloadRequested(url) => {
                     self.download_url(url);
+                }
+                BrowserMessage::SizeProbed { url, size } => {
+                    if let Some(prompt) = self.pending_download.as_mut() {
+                        prompt.apply_probed_size(&url, size);
+                    }
                 }
             }
         }

@@ -59,6 +59,33 @@ impl HttpTransport {
 }
 
 impl DownloadTransport for HttpTransport {
+    fn probe_size(&self, url: &str) -> Result<Option<u64>, TransportError> {
+        let head = self
+            .client
+            .head(url)
+            .send()
+            .map_err(|error| TransportError::Network(error.to_string()))?;
+        match classify_probe(head.status(), head.headers()) {
+            ProbeResponse::Size(size) => return Ok(Some(size)),
+            ProbeResponse::Failed(status) => return Err(TransportError::HttpStatus(status)),
+            ProbeResponse::RetryRange => {}
+        }
+
+        // Some servers reject HEAD. A one-byte range request still reports the
+        // full size through Content-Range without transferring the file.
+        let ranged = self
+            .client
+            .get(url)
+            .header(RANGE, "bytes=0-0")
+            .send()
+            .map_err(|error| TransportError::Network(error.to_string()))?;
+        match classify_probe(ranged.status(), ranged.headers()) {
+            ProbeResponse::Size(size) => Ok(Some(size)),
+            ProbeResponse::Failed(status) => Err(TransportError::HttpStatus(status)),
+            ProbeResponse::RetryRange => Ok(None),
+        }
+    }
+
     fn download(
         &self,
         request: &TransferRequest,
@@ -178,6 +205,29 @@ fn parse_content_range_total(value: &str) -> Option<u64> {
     total.trim().parse().ok()
 }
 
+/// Outcome of reading the size headers of one probe response.
+enum ProbeResponse {
+    Size(u64),
+    RetryRange,
+    Failed(u16),
+}
+
+fn classify_probe(status: StatusCode, headers: &reqwest::header::HeaderMap) -> ProbeResponse {
+    if status.is_success() {
+        return match response_total(headers, 0) {
+            Some(size) => ProbeResponse::Size(size),
+            None => ProbeResponse::RetryRange,
+        };
+    }
+    if matches!(
+        status,
+        StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+    ) {
+        return ProbeResponse::RetryRange;
+    }
+    ProbeResponse::Failed(status.as_u16())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,5 +290,53 @@ mod tests {
     #[test]
     fn missing_size_headers_have_no_total() {
         assert_eq!(response_total(&headers(&[]), 0), None);
+    }
+
+    #[test]
+    fn probe_reads_content_length_from_a_head_response() {
+        let headers = headers(&[("content-length", "1024")]);
+
+        assert!(matches!(
+            classify_probe(StatusCode::OK, &headers),
+            ProbeResponse::Size(1024)
+        ));
+    }
+
+    #[test]
+    fn probe_reads_the_total_from_a_range_response() {
+        let headers = headers(&[("content-range", "bytes 0-0/2048")]);
+
+        assert!(matches!(
+            classify_probe(StatusCode::PARTIAL_CONTENT, &headers),
+            ProbeResponse::Size(2048)
+        ));
+    }
+
+    #[test]
+    fn probe_falls_back_to_a_range_request_when_head_is_rejected() {
+        assert!(matches!(
+            classify_probe(StatusCode::METHOD_NOT_ALLOWED, &headers(&[])),
+            ProbeResponse::RetryRange
+        ));
+        assert!(matches!(
+            classify_probe(StatusCode::NOT_IMPLEMENTED, &headers(&[])),
+            ProbeResponse::RetryRange
+        ));
+    }
+
+    #[test]
+    fn probe_retries_with_a_range_request_when_no_size_header_exists() {
+        assert!(matches!(
+            classify_probe(StatusCode::OK, &headers(&[])),
+            ProbeResponse::RetryRange
+        ));
+    }
+
+    #[test]
+    fn probe_reports_other_failures() {
+        assert!(matches!(
+            classify_probe(StatusCode::FORBIDDEN, &headers(&[])),
+            ProbeResponse::Failed(403)
+        ));
     }
 }

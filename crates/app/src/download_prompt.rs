@@ -70,6 +70,13 @@ impl DownloadPrompt {
         self.extension = sanitize_extension(value);
     }
 
+    /// Records a size probed from this prompt's source, ignoring another URL.
+    pub fn apply_probed_size(&mut self, url: &str, size: u64) {
+        if self.url == url {
+            self.size_bytes = Some(size);
+        }
+    }
+
     /// Moves the destination into `directory` without changing the file name.
     pub fn set_directory(&mut self, directory: PathBuf) {
         self.directory = directory;
@@ -159,6 +166,34 @@ mod tests {
         prompt.set_file_name("a/b:c?d");
 
         assert_eq!(prompt.file_name, "a/b:c?d");
+    }
+
+    #[test]
+    fn probed_size_is_applied_to_the_matching_source() {
+        let mut prompt = DownloadPrompt::new(
+            "https://example.test/files/archive.rar",
+            "archive.rar",
+            None,
+            Path::new("C:/Downloads"),
+        );
+
+        prompt.apply_probed_size("https://example.test/files/archive.rar", 2048);
+
+        assert_eq!(prompt.size_bytes, Some(2048));
+    }
+
+    #[test]
+    fn probed_size_for_another_source_is_ignored() {
+        let mut prompt = DownloadPrompt::new(
+            "https://example.test/files/archive.rar",
+            "archive.rar",
+            None,
+            Path::new("C:/Downloads"),
+        );
+
+        prompt.apply_probed_size("https://example.test/files/other.rar", 2048);
+
+        assert_eq!(prompt.size_bytes, None);
     }
 
     #[test]
