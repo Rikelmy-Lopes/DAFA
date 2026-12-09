@@ -22,6 +22,20 @@ pub enum TransportError {
     Cancelled,
 }
 
+/// Launching a published file with an external program failed.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum OpenError {
+    /// The path no longer names an existing file.
+    #[error("file is not available: {0}")]
+    Unavailable(String),
+    /// The operating system could not start a program for the file.
+    #[error("could not launch a program: {0}")]
+    Launch(String),
+    /// The platform has no file opener adapter.
+    #[error("opening files is not supported on this platform")]
+    Unsupported,
+}
+
 /// Filesystem failure.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum StorageError {
@@ -120,6 +134,12 @@ pub trait DownloadStorage: Send + Sync {
     ) -> Result<PathBuf, StorageError>;
     /// Renames a published file, returning the path actually used.
     fn rename(&self, from: &Path, to: &Path) -> Result<std::path::PathBuf, StorageError>;
+}
+
+/// Opens a published file with the platform's default program.
+pub trait FileOpener: Send + Sync {
+    /// Opens `path` with the associated program and returns a typed failure.
+    fn open(&self, path: &Path) -> Result<(), OpenError>;
 }
 
 /// Persistent configuration storage.

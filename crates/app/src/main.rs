@@ -17,8 +17,8 @@ use std::sync::Arc;
 use dafa_core::{
     init_logging, AppPaths, Catalog, CommandContext, CommandDispatcher, ConfigRepository,
     DownloadService, DownloadStorage, DownloadTransport, FsStorage, HttpTransport, IdGenerator,
-    JsonConfigRepository, Logger, ServicePorts, SettingsService, SystemClock, TracingLogger,
-    TranslationProvider, UuidIdGenerator,
+    JsonConfigRepository, Logger, ServicePorts, SettingsService, SystemClock, SystemFileOpener,
+    TracingLogger, TranslationProvider, UuidIdGenerator,
 };
 use eframe::egui;
 
@@ -74,6 +74,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let context = Arc::new(CommandContext {
         downloads: service.clone(),
         settings: settings.clone(),
+        opener: Arc::new(SystemFileOpener),
     });
     let dispatcher = Arc::new(CommandDispatcher::new(context));
     let downloads_dir: PathBuf = paths.downloads_dir().to_path_buf();

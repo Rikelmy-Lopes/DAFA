@@ -1,11 +1,22 @@
 //! Downloads screen: queue rows, progress and lifecycle actions.
 
-use dafa_core::{format_elapsed, format_progress_with_unknown, Download, DownloadState};
+use dafa_core::{
+    format_elapsed, format_progress_with_unknown, Download, DownloadId, DownloadState,
+};
 use eframe::egui::{self, RichText};
 
 use crate::theme::Theme;
 use crate::ui::common::{primary_button, state_color, state_key};
 use crate::viewmodel::{file_name, DownloadAction, ViewModel};
+
+// Fixed and proportional column widths keep every row aligned while the progress bar
+// absorbs the remaining space.
+const NAME_SHARE: f32 = 0.22;
+const NAME_MIN_WIDTH: f32 = 120.0;
+const NAME_MAX_WIDTH: f32 = 320.0;
+const PROGRESS_MIN_WIDTH: f32 = 160.0;
+const ELAPSED_WIDTH: f32 = 120.0;
+const STATE_WIDTH: f32 = 90.0;
 
 /// Renders the download queue.
 pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
@@ -51,105 +62,194 @@ fn show_empty(ui: &mut egui::Ui, view_model: &ViewModel, theme: &Theme) {
 
 fn show_row(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme, download: &Download) {
     let name = file_name(download.destination());
+    let has_error = download.last_error().is_some();
+    let row_height = row_height(ui, theme, has_error);
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), row_height),
+        egui::Sense::click(),
+    );
+    let openable = download.state() == DownloadState::Completed;
+
+    let mut row_ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
     egui::Frame::new()
         .fill(theme.palette.surface)
         .stroke(egui::Stroke::new(theme.shape.border, theme.palette.border))
         .corner_radius(egui::CornerRadius::same(theme.shape.corner))
         .inner_margin(theme.spacing.md)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(name).strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(view_model.t(state_key(download.state())))
-                            .color(state_color(download.state(), theme))
-                            .strong(),
-                    );
-                });
-            });
-            ui.add_space(theme.spacing.xs);
-            let total = download.total();
-            let downloaded = download.downloaded();
-            let fraction = match total {
-                Some(total) if total > 0 => downloaded as f32 / total as f32,
-                _ => 0.0,
-            };
-            let progress_text = format_progress_with_unknown(
-                downloaded,
-                total,
-                &view_model.t("downloads.progress.unknown"),
-            );
-            ui.add(
-                egui::ProgressBar::new(fraction)
-                    .desired_width(ui.available_width())
-                    .text(progress_text),
-            );
-            show_elapsed(ui, view_model, theme, download);
+        .show(&mut row_ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = theme.spacing.xs;
+            show_row_columns(ui, view_model, theme, download, &name);
             if let Some(error) = download.last_error() {
-                ui.add_space(theme.spacing.xs);
-                ui.label(
-                    RichText::new(format!("{}: {error}", view_model.t("downloads.error")))
-                        .color(theme.palette.danger),
-                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{}: {error}", view_model.t("downloads.error")))
+                            .color(theme.palette.danger),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(error);
             }
-            ui.add_space(theme.spacing.sm);
-            show_actions(ui, view_model, theme, download);
         });
+
+    if openable && response.double_clicked() {
+        view_model.request_action(DownloadAction::Open(download.id().clone()));
+    }
     ui.add_space(theme.spacing.sm);
 }
 
-fn show_elapsed(ui: &mut egui::Ui, view_model: &ViewModel, theme: &Theme, download: &Download) {
-    if download.state() == DownloadState::Queued {
-        return;
-    }
-    let elapsed = format_elapsed(download.elapsed(view_model.now()));
-    ui.label(
-        RichText::new(format!("{} {}", view_model.t("downloads.elapsed"), elapsed))
-            .color(theme.palette.muted),
+fn row_height(ui: &egui::Ui, theme: &Theme, has_error: bool) -> f32 {
+    let line = ui.spacing().interact_size.y;
+    let error = if has_error {
+        theme.spacing.xs + ui.text_style_height(&egui::TextStyle::Body)
+    } else {
+        0.0
+    };
+    line + error + theme.spacing.md * 2.0 + theme.shape.border * 2.0
+}
+
+fn show_row_columns(
+    ui: &mut egui::Ui,
+    view_model: &mut ViewModel,
+    theme: &Theme,
+    download: &Download,
+    name: &str,
+) {
+    // The row draws right to left: actions end at the right edge, then state and
+    // elapsed, while the progress bar fills every pixel left between them and the name.
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let available = ui.available_width();
+        show_actions(ui, view_model, theme, download);
+        show_state(ui, view_model, theme, download);
+        show_elapsed(ui, view_model, theme, download);
+        let gap = ui.spacing().item_spacing.x;
+        let name_width = (available * NAME_SHARE).clamp(NAME_MIN_WIDTH, NAME_MAX_WIDTH);
+        let progress_width = (ui.available_width() - name_width - gap).max(PROGRESS_MIN_WIDTH);
+        show_progress(ui, view_model, download, progress_width);
+        column(ui, name_width, |ui| {
+            ui.add(egui::Label::new(RichText::new(name).strong()).truncate());
+        });
+    });
+}
+
+/// Allocates one fixed-width column on the row line.
+fn column(ui: &mut egui::Ui, width: f32, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let height = ui.spacing().interact_size.y;
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        add_contents,
     );
+}
+
+fn show_progress(ui: &mut egui::Ui, view_model: &ViewModel, download: &Download, width: f32) {
+    let total = download.total();
+    let downloaded = download.downloaded();
+    let fraction = match total {
+        Some(total) if total > 0 => downloaded as f32 / total as f32,
+        _ => 0.0,
+    };
+    let progress_text = format_progress_with_unknown(
+        downloaded,
+        total,
+        &view_model.t("downloads.progress.unknown"),
+    );
+    ui.add(
+        egui::ProgressBar::new(fraction)
+            .desired_width(width)
+            .text(progress_text),
+    );
+}
+
+fn show_state(ui: &mut egui::Ui, view_model: &ViewModel, theme: &Theme, download: &Download) {
+    column(ui, STATE_WIDTH, |ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(view_model.t(state_key(download.state())))
+                    .color(state_color(download.state(), theme))
+                    .strong(),
+            )
+            .truncate(),
+        );
+    });
+}
+
+fn show_elapsed(ui: &mut egui::Ui, view_model: &ViewModel, theme: &Theme, download: &Download) {
+    column(ui, ELAPSED_WIDTH, |ui| {
+        if download.state() == DownloadState::Queued {
+            return;
+        }
+        let elapsed = format_elapsed(download.elapsed(view_model.now()));
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("{} {}", view_model.t("downloads.elapsed"), elapsed))
+                    .color(theme.palette.muted),
+            )
+            .truncate(),
+        );
+    });
+}
+
+/// One button shown in the actions column, listed in visual order.
+enum RowButton {
+    Command(&'static str, DownloadAction),
+    Remove,
 }
 
 fn show_actions(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme, download: &Download) {
     let id = download.id().clone();
-    ui.horizontal(|ui| match download.state() {
-        DownloadState::Queued => {
-            if ui.button(view_model.t("downloads.action.start")).clicked() {
-                view_model.request_action(DownloadAction::Start(id.clone()));
+    let buttons = row_buttons(download.state(), &id);
+    // The row layout is right to left, so reversing the visual order keeps the
+    // drawn order unchanged while the group ends at the row's right edge.
+    for button in buttons.iter().rev() {
+        match button {
+            RowButton::Command(key, action) => {
+                if ui.button(view_model.t(key)).clicked() {
+                    view_model.request_action(action.clone());
+                }
             }
-            if ui.button(view_model.t("downloads.action.cancel")).clicked() {
-                view_model.request_action(DownloadAction::Cancel(id.clone()));
-            }
+            RowButton::Remove => show_remove(ui, view_model, theme, &id),
         }
-        DownloadState::Running => {
-            if ui.button(view_model.t("downloads.action.pause")).clicked() {
-                view_model.request_action(DownloadAction::Pause(id.clone()));
-            }
-            if ui.button(view_model.t("downloads.action.cancel")).clicked() {
-                view_model.request_action(DownloadAction::Cancel(id.clone()));
-            }
-        }
-        DownloadState::Paused => {
-            if ui.button(view_model.t("downloads.action.resume")).clicked() {
-                view_model.request_action(DownloadAction::Resume(id.clone()));
-            }
-            if ui.button(view_model.t("downloads.action.cancel")).clicked() {
-                view_model.request_action(DownloadAction::Cancel(id.clone()));
-            }
-            show_remove(ui, view_model, theme, &id);
-        }
-        DownloadState::Failed => {
-            if ui.button(view_model.t("downloads.action.retry")).clicked() {
-                view_model.request_action(DownloadAction::Retry(id.clone()));
-            }
-            if ui.button(view_model.t("downloads.action.cancel")).clicked() {
-                view_model.request_action(DownloadAction::Cancel(id.clone()));
-            }
-            show_remove(ui, view_model, theme, &id);
-        }
-        DownloadState::Completed | DownloadState::Cancelled => {
-            show_remove(ui, view_model, theme, &id);
-        }
-    });
+    }
+}
+
+fn row_buttons(state: DownloadState, id: &DownloadId) -> Vec<RowButton> {
+    match state {
+        DownloadState::Queued => vec![
+            RowButton::Command("downloads.action.start", DownloadAction::Start(id.clone())),
+            RowButton::Command(
+                "downloads.action.cancel",
+                DownloadAction::Cancel(id.clone()),
+            ),
+        ],
+        DownloadState::Running => vec![
+            RowButton::Command("downloads.action.pause", DownloadAction::Pause(id.clone())),
+            RowButton::Command(
+                "downloads.action.cancel",
+                DownloadAction::Cancel(id.clone()),
+            ),
+        ],
+        DownloadState::Paused => vec![
+            RowButton::Command(
+                "downloads.action.resume",
+                DownloadAction::Resume(id.clone()),
+            ),
+            RowButton::Command(
+                "downloads.action.cancel",
+                DownloadAction::Cancel(id.clone()),
+            ),
+            RowButton::Remove,
+        ],
+        DownloadState::Failed => vec![
+            RowButton::Command("downloads.action.retry", DownloadAction::Retry(id.clone())),
+            RowButton::Command(
+                "downloads.action.cancel",
+                DownloadAction::Cancel(id.clone()),
+            ),
+            RowButton::Remove,
+        ],
+        DownloadState::Completed | DownloadState::Cancelled => vec![RowButton::Remove],
+    }
 }
 
 fn show_remove(

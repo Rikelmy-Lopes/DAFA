@@ -3,7 +3,7 @@
 use thiserror::Error;
 
 use crate::application::config::ConfigError;
-use crate::application::ports::{StorageError, TransportError};
+use crate::application::ports::{OpenError, StorageError, TransportError};
 use crate::domain::errors::DomainError;
 
 /// A command or use case could not complete.
@@ -21,9 +21,15 @@ pub enum ApplicationError {
     /// The configured concurrency limit is already in use.
     #[error("concurrency limit reached")]
     ConcurrencyLimitReached,
+    /// Only a finished download can be opened.
+    #[error("download is not completed")]
+    DownloadNotCompleted,
     /// The download is not in a state that accepts the action.
     #[error(transparent)]
     Domain(#[from] DomainError),
+    /// The file could not be opened with an external program.
+    #[error(transparent)]
+    Open(#[from] OpenError),
     /// Transport adapter failure.
     #[error(transparent)]
     Transport(#[from] TransportError),

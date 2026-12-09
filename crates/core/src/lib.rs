@@ -8,6 +8,7 @@ pub mod domain;
 pub mod infrastructure;
 
 pub use application::commands::cancel_download::CancelDownload;
+pub use application::commands::open_download::OpenDownload;
 pub use application::commands::pause_download::PauseDownload;
 pub use application::commands::queue_and_start_download::QueueAndStartDownload;
 pub use application::commands::queue_download::QueueDownload;
@@ -28,8 +29,8 @@ pub use application::naming::{
     compose_file_name, destination_in, sanitize_extension, sanitize_file_name, split_file_name,
 };
 pub use application::ports::{
-    Clock, ConfigRepository, DownloadStorage, DownloadTransport, IdGenerator, Logger,
-    SourceMetadata, StorageError, TransferOutcome, TransferRequest, TranslationProvider,
+    Clock, ConfigRepository, DownloadStorage, DownloadTransport, FileOpener, IdGenerator, Logger,
+    OpenError, SourceMetadata, StorageError, TransferOutcome, TransferRequest, TranslationProvider,
     TransportError,
 };
 pub use application::scan::{
@@ -46,4 +47,5 @@ pub use infrastructure::logger::{init_logging, LogError, LogGuard, TracingLogger
 pub use infrastructure::paths::{AppPaths, PathsError};
 pub use infrastructure::storage::FsStorage;
 pub use infrastructure::system::{SystemClock, UuidIdGenerator};
+pub use infrastructure::system_opener::SystemFileOpener;
 pub use infrastructure::transport::HttpTransport;

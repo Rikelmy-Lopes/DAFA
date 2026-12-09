@@ -107,6 +107,7 @@ Domain events include `DownloadQueued`, `DownloadStarted`, `DownloadProgress`, `
 | `TranslationProvider` | Catalog adapter | Key lookup with English fallback |
 | `Clock` | System clock adapter | Timestamps for events and logs |
 | `IdGenerator` | ID adapter | Download and queue identifiers |
+| `FileOpener` | System opener adapter | Opens a finished download with the platform's associated program |
 
 The webview is intentionally absent from this table. It lives in `app`; the composition root bridges its messages into application commands and events.
 

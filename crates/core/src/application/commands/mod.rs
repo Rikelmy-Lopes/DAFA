@@ -1,6 +1,7 @@
 //! Commands, their dispatcher and the shared execution context.
 
 pub mod cancel_download;
+pub mod open_download;
 pub mod pause_download;
 pub mod queue_and_start_download;
 pub mod queue_download;
@@ -13,6 +14,7 @@ pub mod start_download;
 use std::sync::Arc;
 
 use crate::application::errors::ApplicationError;
+use crate::application::ports::FileOpener;
 use crate::application::service::DownloadService;
 use crate::application::settings::SettingsService;
 
@@ -22,6 +24,8 @@ pub struct CommandContext {
     pub downloads: Arc<DownloadService>,
     /// Configuration use cases.
     pub settings: Arc<SettingsService>,
+    /// Opens finished files with an external program.
+    pub opener: Arc<dyn FileOpener>,
 }
 
 /// A UI intent with a stable identifier and one use-case call.
@@ -46,8 +50,9 @@ pub(crate) mod test_support {
     use crate::application::config::Config;
     use crate::application::events::DomainEvent;
     use crate::application::ports::{
-        Clock, ConfigRepository, DownloadStorage, DownloadTransport, IdGenerator, Logger,
-        PartialWriter, StorageError, TransferOutcome, TransferRequest, TransportError,
+        Clock, ConfigRepository, DownloadStorage, DownloadTransport, FileOpener, IdGenerator,
+        Logger, OpenError, PartialWriter, StorageError, TransferOutcome, TransferRequest,
+        TransportError,
     };
     use crate::application::service::{DownloadService, ServicePorts};
     use crate::application::settings::SettingsService;
@@ -58,6 +63,7 @@ pub(crate) mod test_support {
         pub(crate) settings: Arc<SettingsService>,
         pub(crate) receiver: Mutex<Receiver<DomainEvent>>,
         pub(crate) storage: Arc<MemoryStorage>,
+        pub(crate) opener: Arc<RecordingOpener>,
         pub(crate) config: Config,
     }
 
@@ -91,6 +97,7 @@ pub(crate) mod test_support {
             settings,
             receiver: Mutex::new(receiver),
             storage,
+            opener: Arc::new(RecordingOpener::default()),
             config,
         }
     }
@@ -310,6 +317,24 @@ pub(crate) mod test_support {
         }
     }
 
+    #[derive(Default)]
+    pub(crate) struct RecordingOpener {
+        opened: Mutex<Vec<PathBuf>>,
+    }
+
+    impl RecordingOpener {
+        pub(crate) fn opened(&self) -> Vec<PathBuf> {
+            self.opened.lock().expect("lock").clone()
+        }
+    }
+
+    impl FileOpener for RecordingOpener {
+        fn open(&self, path: &Path) -> Result<(), OpenError> {
+            self.opened.lock().expect("lock").push(path.to_path_buf());
+            Ok(())
+        }
+    }
+
     pub(crate) struct NoopLogger;
 
     impl Logger for NoopLogger {
@@ -340,6 +365,7 @@ pub(crate) mod test_support {
             crate::application::commands::CommandContext {
                 downloads: self.service.clone(),
                 settings: self.settings.clone(),
+                opener: self.opener.clone(),
             }
         }
 

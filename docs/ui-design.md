@@ -25,6 +25,8 @@ Each screen owns one purpose and does not embed another screen's business rules.
 
 The Downloads tab shows an Add download button in the top right corner, in the empty state and above the queue. The empty state offers no browser shortcut.
 
+Each queue row is one line of aligned columns: file name, progress, elapsed time, state and actions. Columns fill the window width; long file names and errors truncate instead of wrapping. Double-clicking a completed row opens its file with the operating system's default program.
+
 The button opens a URL dialog with a URL field, an OK button and a Cancel button. Cancel closes the dialog without proceeding.
 
 OK validates the entered URL and inspects its source metadata: file name, extension and size when the server reports them. Inspection runs in the background and the dialog shows a pending state until it finishes. A URL that fails validation shows an error and keeps the dialog open; metadata that the server does not report stays unknown.

@@ -8,9 +8,9 @@ use std::time::{Duration, Instant, SystemTime};
 use dafa_core::{
     normalize_url, propose_files, suggest_file_name, ApplicationError, CancelDownload, Command,
     CommandDispatcher, Config, DiscoveredFile, DomainEvent, Download, DownloadId, DownloadService,
-    FileLink, FileType, PauseDownload, QueueAndStartDownload, QueueDownload, RemoveDownload,
-    ResumeDownload, RetryDownload, SaveSettings, ScanFilter, SourceMetadata, StartDownload,
-    TranslationProvider,
+    FileLink, FileType, OpenDownload, PauseDownload, QueueAndStartDownload, QueueDownload,
+    RemoveDownload, ResumeDownload, RetryDownload, SaveSettings, ScanFilter, SourceMetadata,
+    StartDownload, TranslationProvider,
 };
 use eframe::egui;
 
@@ -64,6 +64,7 @@ pub enum DownloadAction {
     Resume(DownloadId),
     Cancel(DownloadId),
     Retry(DownloadId),
+    Open(DownloadId),
     Remove(DownloadId),
 }
 
@@ -712,6 +713,7 @@ impl ViewModel {
             DownloadAction::Resume(id) => Box::new(ResumeDownload::new(id)),
             DownloadAction::Cancel(id) => Box::new(CancelDownload::new(id)),
             DownloadAction::Retry(id) => Box::new(RetryDownload::new(id)),
+            DownloadAction::Open(id) => Box::new(OpenDownload::new(id)),
             DownloadAction::Remove(id) => Box::new(RemoveDownload::new(id)),
         };
         self.dispatch(command, None, None);
@@ -747,10 +749,12 @@ impl ViewModel {
 fn error_key(error: &ApplicationError) -> &'static str {
     match error {
         ApplicationError::DownloadNotFound => "error.download_not_found",
+        ApplicationError::DownloadNotCompleted => "error.download_not_completed",
         ApplicationError::InvalidUrl(_) => "error.invalid_url",
         ApplicationError::UnsupportedScheme(_) => "error.unsupported_scheme",
         ApplicationError::ConcurrencyLimitReached => "error.concurrency_limit",
         ApplicationError::Domain(_) => "error.invalid_transition",
+        ApplicationError::Open(_) => "error.open",
         ApplicationError::Transport(_) => "error.transport",
         ApplicationError::Storage(_) => "error.storage",
         ApplicationError::Config(_) => "error.config",
