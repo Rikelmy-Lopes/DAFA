@@ -4,7 +4,7 @@ use dafa_core::shorten_url;
 use eframe::egui::{self, RichText};
 
 use crate::theme::Theme;
-use crate::ui::common::{paint_backdrop, toolbar_button, ToolbarIcon};
+use crate::ui::common::{toolbar_button, ToolbarIcon};
 use crate::viewmodel::ViewModel;
 
 /// Renders the browser controls and returns the rectangle reserved for the webview.
@@ -57,11 +57,6 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) -> Opt
         empty_panel(ui, &view_model.t("browser.webview_unavailable"), theme);
         return None;
     }
-    if view_model.scan_modal_open() {
-        paint_backdrop(ui, rect, theme);
-        show_scan_modal(ui, view_model, theme);
-        return None;
-    }
     if rect.height() > theme.spacing.xl {
         ui.allocate_rect(rect, egui::Sense::hover());
     }
@@ -80,80 +75,65 @@ fn empty_panel(ui: &mut egui::Ui, message: &str, theme: &Theme) {
         });
 }
 
-fn show_scan_modal(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
+/// Renders the scan-results dialog body. It runs inside its own native window.
+pub fn show_scan_modal(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
     if !view_model.scan_modal_open() {
         return;
     }
-    let title = view_model.t("browser.scan_modal.title");
     let close = view_model.t("browser.scan_modal.close");
     let download = view_model.t("browser.scan_modal.download");
     let refresh = view_model.t("browser.scan_modal.refresh");
     let filter = view_model.t("scan.filter");
     let empty_title = view_model.t("browser.scan_empty.title");
     let empty_body = view_model.t("browser.scan_empty.body");
-    let mut open = true;
 
-    egui::Window::new(title)
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(true)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .default_width(620.0)
-        .show(ui.ctx(), |ui| {
-            ui.horizontal(|ui| {
-                if ui.button(filter).clicked() {
-                    view_model.toggle_scan_filter();
-                }
-                if ui.button(refresh).clicked() {
-                    view_model.rescan_page();
+    ui.horizontal(|ui| {
+        if ui.button(filter).clicked() {
+            view_model.toggle_scan_filter();
+        }
+        if ui.button(refresh).clicked() {
+            view_model.rescan_page();
+        }
+    });
+    if view_model.scan_filter_open() {
+        show_filter_panel(ui, view_model, theme);
+    }
+    ui.separator();
+    let results = view_model.scan_results().to_vec();
+    if results.is_empty() {
+        ui.label(RichText::new(empty_title).strong());
+        ui.label(RichText::new(empty_body).color(theme.palette.muted));
+    } else {
+        egui::ScrollArea::vertical()
+            .max_height(360.0)
+            .show(ui, |ui| {
+                for link in &results {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(view_model.t(link.file_type.label_key()))
+                                .color(theme.palette.muted)
+                                .small(),
+                        );
+                        let short = shorten_url(&link.url, 48);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(short).monospace().color(theme.palette.text),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&link.url);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button(&download).clicked() {
+                                view_model.download_scan_result(link.clone());
+                            }
+                        });
+                    });
+                    ui.separator();
                 }
             });
-            if view_model.scan_filter_open() {
-                show_filter_panel(ui, view_model, theme);
-            }
-            ui.separator();
-            let results = view_model.scan_results().to_vec();
-            if results.is_empty() {
-                ui.label(RichText::new(empty_title).strong());
-                ui.label(RichText::new(empty_body).color(theme.palette.muted));
-            } else {
-                egui::ScrollArea::vertical()
-                    .max_height(360.0)
-                    .show(ui, |ui| {
-                        for link in &results {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(view_model.t(link.file_type.label_key()))
-                                        .color(theme.palette.muted)
-                                        .small(),
-                                );
-                                let short = shorten_url(&link.url, 48);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(short).monospace().color(theme.palette.text),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(&link.url);
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.button(&download).clicked() {
-                                            view_model.download_scan_result(link.clone());
-                                        }
-                                    },
-                                );
-                            });
-                            ui.separator();
-                        }
-                    });
-            }
-            if ui.button(close).clicked() {
-                view_model.set_scan_modal_open(false);
-            }
-        });
-
-    if !open {
+    }
+    ui.add_space(theme.spacing.sm);
+    if ui.button(close).clicked() {
         view_model.set_scan_modal_open(false);
     }
 }

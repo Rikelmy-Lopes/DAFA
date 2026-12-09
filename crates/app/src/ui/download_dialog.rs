@@ -40,21 +40,19 @@ pub enum DialogAction {
     Cancel,
 }
 
-/// Renders the dialog and returns the user's decision.
+/// Renders the dialog content into the given `Ui` and returns the user's decision.
 pub fn show(
-    context: &egui::Context,
+    ui: &mut egui::Ui,
     prompt: &mut DownloadPrompt,
     labels: &DialogLabels,
     theme: &Theme,
     focus: bool,
 ) -> DialogAction {
     let mut action = DialogAction::None;
-    egui::Window::new(&labels.title)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .default_width(560.0)
-        .show(context, |ui| {
+    egui::Frame::new()
+        .fill(theme.palette.surface)
+        .inner_margin(theme.spacing.lg)
+        .show(ui, |ui| {
             field_label(ui, &labels.file_name, theme);
             let mut name = prompt.file_name.clone();
             let name_response = ui.add(

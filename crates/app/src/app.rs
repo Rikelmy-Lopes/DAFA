@@ -12,7 +12,6 @@ use eframe::egui::{self, RichText};
 
 use crate::theme::{self, Theme};
 use crate::ui;
-use crate::ui::common::paint_backdrop;
 use crate::ui::download_dialog::{show, DialogAction, DialogLabels};
 use crate::viewmodel::{BrowserCommand, Screen, ToastKind, ViewModel};
 use crate::webview::BrowserWebView;
@@ -119,36 +118,19 @@ impl DafaApp {
         browser_rect: Option<egui::Rect>,
     ) {
         let enabled = self.view_model.current_config().webview_enabled;
+
         let visible = enabled
             && self.view_model.screen() == Screen::Browser
             && browser_rect.is_some()
-            && !self.view_model.scan_modal_open()
-            && !self.view_model.download_dialog_open()
             && !self.view_model.webview_failed();
 
-        let commands = self.view_model.take_browser_commands();
-        if let Some(webview) = &self.webview {
-            for command in commands {
-                let result = match command {
-                    BrowserCommand::Navigate(url) => webview.navigate(&url),
-                    BrowserCommand::Back => webview.back(),
-                    BrowserCommand::Forward => webview.forward(),
-                    BrowserCommand::Reload => webview.reload(),
-                    BrowserCommand::Rescan(types) => webview.rescan(&types),
-                    BrowserCommand::FocusParent => {
-                        webview.focus_parent();
-                        Ok(())
-                    }
-                };
-                if result.is_err() {
-                    self.view_model.report_navigation_failure();
-                }
-            }
-        }
-
         if !visible {
+            let commands = self.view_model.take_browser_commands();
+            self.apply_browser_commands(commands);
             if let Some(webview) = &self.webview {
-                let _ = webview.hide();
+                if webview.hide().unwrap_or(false) {
+                    context.request_repaint();
+                }
             }
             if !enabled {
                 self.webview = None;
@@ -181,10 +163,121 @@ impl DafaApp {
             }
         }
 
+        let commands = self.view_model.take_browser_commands();
+        self.apply_browser_commands(commands);
         if let Some(webview) = &self.webview {
-            let _ = webview.set_bounds(rect, scale);
-            let _ = webview.set_visible(true);
+            if webview.show(rect, scale).unwrap_or(false) {
+                context.request_repaint();
+            }
         }
+    }
+
+    fn apply_browser_commands(&mut self, commands: Vec<BrowserCommand>) {
+        let Some(webview) = &self.webview else {
+            return;
+        };
+        for command in commands {
+            let result = match command {
+                BrowserCommand::Navigate(url) => webview.navigate(&url),
+                BrowserCommand::Back => webview.back(),
+                BrowserCommand::Forward => webview.forward(),
+                BrowserCommand::Reload => webview.reload(),
+                BrowserCommand::Rescan(types) => webview.rescan(&types),
+                BrowserCommand::FocusParent => {
+                    webview.focus_parent();
+                    Ok(())
+                }
+            };
+            if result.is_err() {
+                self.view_model.report_navigation_failure();
+            }
+        }
+    }
+
+    /// Renders dialogs in their own native windows, above the child webview.
+    fn show_overlays(&mut self, context: &egui::Context, theme: &Theme, labels: &DialogLabels) {
+        if self.view_model.screen() != Screen::Browser {
+            return;
+        }
+        if self.view_model.download_dialog_open() {
+            self.show_download_dialog(context, theme, labels);
+        } else if self.view_model.scan_modal_open() {
+            self.show_scan_dialog(context, theme);
+        }
+    }
+
+    fn show_download_dialog(
+        &mut self,
+        context: &egui::Context,
+        theme: &Theme,
+        labels: &DialogLabels,
+    ) {
+        let focus = self.view_model.take_dialog_focus();
+        let Some(prompt) = self.view_model.pending_download_mut() else {
+            return;
+        };
+        let mut action = DialogAction::None;
+        let mut close_requested = false;
+        context.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("download-dialog"),
+            dialog_viewport(context, &labels.title, egui::vec2(560.0, 380.0)).with_resizable(false),
+            |ui, _class| {
+                close_requested = ui.input(|input| input.viewport().close_requested());
+                egui::Frame::central_panel(ui.style()).show(ui, |ui| {
+                    action = show(ui, prompt, labels, theme, focus);
+                });
+            },
+        );
+
+        let action = if close_requested {
+            DialogAction::Cancel
+        } else {
+            action
+        };
+        match action {
+            DialogAction::Start => self.view_model.start_pending_download(),
+            DialogAction::Cancel => self.view_model.cancel_pending_download(),
+            DialogAction::None => {}
+        }
+    }
+
+    fn show_scan_dialog(&mut self, context: &egui::Context, theme: &Theme) {
+        let title = self.view_model.t("browser.scan_modal.title");
+        let mut close_requested = false;
+        context.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("scan-dialog"),
+            dialog_viewport(context, &title, egui::vec2(680.0, 520.0)).with_resizable(true),
+            |ui, _class| {
+                close_requested = ui.input(|input| input.viewport().close_requested());
+                egui::Frame::central_panel(ui.style()).show(ui, |ui| {
+                    ui::browser::show_scan_modal(ui, &mut self.view_model, theme);
+                });
+            },
+        );
+
+        if close_requested {
+            self.view_model.set_scan_modal_open(false);
+        }
+    }
+}
+
+/// Builds a dialog window centred on the main window and above the webview.
+///
+/// A native child webview always paints above the egui surface, so a dialog
+/// drawn in the main window would be covered by it. A separate native window
+/// is composed above the child and needs no webview hiding.
+fn dialog_viewport(
+    context: &egui::Context,
+    title: &str,
+    size: egui::Vec2,
+) -> egui::ViewportBuilder {
+    let builder = egui::ViewportBuilder::default()
+        .with_title(title.to_owned())
+        .with_inner_size(size)
+        .with_always_on_top();
+    match context.input(|input| input.viewport().outer_rect) {
+        Some(parent) => builder.with_position(parent.center() - size * 0.5),
+        None => builder,
     }
 }
 
@@ -211,26 +304,7 @@ impl eframe::App for DafaApp {
         let mut browser_rect = None;
         egui::CentralPanel::default().show(ui, |ui| match self.view_model.screen() {
             Screen::Browser => {
-                if self.view_model.download_dialog_open() {
-                    let rect = ui.available_rect_before_wrap();
-                    if rect.height() > theme.spacing.xl {
-                        paint_backdrop(ui, rect, &theme);
-                        let focus = self.view_model.take_dialog_focus();
-                        if let Some(prompt) = self.view_model.pending_download_mut() {
-                            match show(ui.ctx(), prompt, &labels, &theme, focus) {
-                                DialogAction::Start => {
-                                    self.view_model.start_pending_download();
-                                }
-                                DialogAction::Cancel => {
-                                    self.view_model.cancel_pending_download();
-                                }
-                                DialogAction::None => {}
-                            }
-                        }
-                    }
-                } else {
-                    browser_rect = ui::browser::show(ui, &mut self.view_model, &theme);
-                }
+                browser_rect = ui::browser::show(ui, &mut self.view_model, &theme);
             }
             Screen::Downloads => {
                 ui::downloads::show(ui, &mut self.view_model, &theme);
@@ -241,6 +315,7 @@ impl eframe::App for DafaApp {
         });
 
         self.sync_webview(ui.ctx(), frame, browser_rect);
+        self.show_overlays(ui.ctx(), &theme, &labels);
     }
 
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {

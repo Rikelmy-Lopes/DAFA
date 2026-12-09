@@ -12,6 +12,9 @@ use wry::{PageLoadEvent, Rect, WebView, WebViewBuilder};
 use crate::scanners;
 use crate::viewmodel::BrowserMessage;
 
+/// Horizontal offset that keeps a collapsed webview outside the parent client area.
+const HIDDEN_X: i32 = -100_000;
+
 #[derive(Debug, Deserialize)]
 struct ScannedItem {
     #[serde(rename = "type")]
@@ -28,7 +31,7 @@ struct DownloadRequest {
 pub struct BrowserWebView {
     view: WebView,
     last_bounds: Cell<Option<Rect>>,
-    visible: Cell<bool>,
+    on_screen: Cell<bool>,
 }
 
 impl BrowserWebView {
@@ -89,40 +92,43 @@ impl BrowserWebView {
         Ok(Self {
             view,
             last_bounds: Cell::new(Some(bounds)),
-            visible: Cell::new(true),
+            on_screen: Cell::new(true),
         })
     }
 
-    /// Repositions the webview only when the rectangle changed.
-    pub fn set_bounds(&self, rect: egui::Rect, scale: f32) -> Result<(), String> {
+    /// Moves the webview onto the given rectangle. Returns true when it was hidden.
+    ///
+    /// The webview is never toggled invisible: WebView2 paints a black surface
+    /// when it is hidden, which then covers the egui overlay.
+    pub fn show(&self, rect: egui::Rect, scale: f32) -> Result<bool, String> {
+        let was_hidden = !self.on_screen.get();
         let bounds = bounds(rect, scale);
-        if self.last_bounds.get() == Some(bounds) {
-            return Ok(());
+        if was_hidden || self.last_bounds.get() != Some(bounds) {
+            self.view
+                .set_bounds(bounds)
+                .map_err(|error| error.to_string())?;
+            self.last_bounds.set(Some(bounds));
         }
-        self.view
-            .set_bounds(bounds)
-            .map_err(|error| error.to_string())?;
-        self.last_bounds.set(Some(bounds));
-        Ok(())
+        self.on_screen.set(true);
+        Ok(was_hidden)
     }
 
-    /// Shows or hides the native child window only on state changes.
-    pub fn set_visible(&self, visible: bool) -> Result<(), String> {
-        if self.visible.get() == visible {
-            return Ok(());
+    /// Parks the webview outside the parent client area. Returns true when moved.
+    pub fn hide(&self) -> Result<bool, String> {
+        if !self.on_screen.get() {
+            return Ok(false);
         }
-        self.view
-            .set_visible(visible)
-            .map_err(|error| error.to_string())?;
-        self.visible.set(visible);
-        Ok(())
-    }
-
-    /// Hides the native child window so the egui surface shows through.
-    pub fn hide(&self) -> Result<(), String> {
-        self.set_visible(false)?;
+        let current = self
+            .last_bounds
+            .get()
+            .or_else(|| self.view.bounds().ok())
+            .unwrap_or_default();
+        self.on_screen.set(false);
         self.last_bounds.set(None);
-        Ok(())
+        self.view
+            .set_bounds(offscreen_bounds(current))
+            .map_err(|error| error.to_string())?;
+        Ok(true)
     }
 
     /// Re-runs the page scan on demand, for pages that lazy-load files.
@@ -179,5 +185,46 @@ fn bounds(rect: egui::Rect, scale: f32) -> Rect {
     Rect {
         position: PhysicalPosition::new(x, y).into(),
         size: PhysicalSize::new(width, height).into(),
+    }
+}
+
+/// Keeps the original size so the page does not reflow, but parks it off-screen.
+fn offscreen_bounds(bounds: Rect) -> Rect {
+    Rect {
+        position: PhysicalPosition::new(HIDDEN_X, 0).into(),
+        size: bounds.size,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wry::dpi::{PhysicalSize, Position, Size};
+
+    use super::*;
+
+    fn physical_rect(width: u32, height: u32) -> Rect {
+        Rect {
+            position: PhysicalPosition::new(40, 60).into(),
+            size: PhysicalSize::new(width, height).into(),
+        }
+    }
+
+    #[test]
+    fn offscreen_bounds_move_the_window_outside_the_client_area() {
+        let hidden = offscreen_bounds(physical_rect(640, 480));
+
+        match hidden.position {
+            Position::Physical(position) => assert!(position.x < 0),
+            Position::Logical(_) => panic!("expected physical position"),
+        }
+    }
+
+    #[test]
+    fn offscreen_bounds_keep_the_size_to_avoid_a_page_reflow() {
+        let bounds = physical_rect(640, 480);
+        let hidden = offscreen_bounds(bounds);
+
+        assert_eq!(hidden.size, Size::Physical(PhysicalSize::new(640, 480)));
+        assert_eq!(bounds.size, hidden.size);
     }
 }

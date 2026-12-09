@@ -42,6 +42,7 @@ cargo test
 11. **Windows and Linux are both supported.** Use platform-neutral APIs; hide OS differences behind an adapter. Test both targets.
 12. **Do not edit generated output, `target/`, or lockfile by hand.**
 13. **GUI testing belongs to the user.** Never test the GUI manually: do not launch the executable, click through the window, or take screenshots. The user performs all GUI verification; agents verify only through the automated checks above.
+14. **Never draw an overlay over the webview.** The native child webview always paints above the egui surface, so egui cannot cover it. Render every dialog, modal or overlay that must appear over the webview in its own native viewport through `Context::show_viewport_immediate`, as `app::show_overlays` does. Do not hide, move or destroy the webview to make room for an overlay: WebView2 leaves a gray or black surface behind.
 
 ## Design principles
 

@@ -95,13 +95,3 @@ fn paint_reload(painter: &egui::Painter, center: egui::Pos2, theme: &Theme, stro
     painter.line_segment([tip, point + normal * head], stroke);
     painter.line_segment([tip, point - normal * head], stroke);
 }
-
-/// Paints a modal backdrop behind a dialog.
-pub fn paint_backdrop(ui: &mut egui::Ui, rect: egui::Rect, theme: &Theme) {
-    let painter = ui.painter();
-    painter.rect_filled(
-        rect,
-        egui::CornerRadius::same(theme.shape.corner),
-        theme.palette.surface,
-    );
-}
