@@ -104,11 +104,14 @@
   "status.navigation_failed": "Navigation failed",
   "status.scan_complete": "Page scan complete",
   "download.dialog.title": "New download",
-  "download.dialog.file_name": "File name",
   "download.dialog.url": "URL",
+  "download.dialog.copy": "Copy",
+  "download.dialog.file_name": "File name",
+  "download.dialog.extension": "Extension",
   "download.dialog.size": "Size",
   "download.dialog.size_unknown": "Unknown",
   "download.dialog.location": "Save to",
+  "download.dialog.change_folder": "Change folder",
   "download.dialog.start": "Start",
   "download.dialog.cancel": "Cancel"
 }

@@ -13,16 +13,22 @@ use crate::theme::Theme;
 pub struct DialogLabels {
     /// Window title.
     pub title: String,
-    /// File name field label.
-    pub file_name: String,
     /// URL field label.
     pub url: String,
+    /// Copy button label.
+    pub copy: String,
+    /// File name field label.
+    pub file_name: String,
+    /// File extension field label.
+    pub extension: String,
     /// Size field label.
     pub size: String,
     /// Fallback when the size is unknown.
     pub size_unknown: String,
     /// Destination field label.
     pub location: String,
+    /// Folder picker button label.
+    pub change_folder: String,
     /// Confirm button label.
     pub start: String,
     /// Dismiss button label.
@@ -36,6 +42,8 @@ pub enum DialogAction {
     None,
     /// The user confirmed the shown metadata.
     Start,
+    /// The user wants to choose a different destination folder.
+    PickFolder,
     /// The user discarded the download.
     Cancel,
 }
@@ -53,32 +61,52 @@ pub fn show(
         .fill(theme.palette.surface)
         .inner_margin(theme.spacing.lg)
         .show(ui, |ui| {
-            field_label(ui, &labels.file_name, theme);
-            let mut name = prompt.file_name.clone();
-            let name_response = ui.add(
-                egui::TextEdit::singleline(&mut name)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(labels.file_name.clone()),
-            );
-            let name_changed = name_response.changed();
-            if focus {
-                name_response.request_focus();
-            }
-            if name_changed {
-                prompt.set_file_name(&name);
-            }
+            field_label(ui, &labels.url, theme);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(&labels.copy).clicked() {
+                        ui.ctx().copy_text(prompt.url.clone());
+                    }
+                    let mut url = prompt.url.clone();
+                    ui.add_enabled(
+                        false,
+                        egui::TextEdit::singleline(&mut url).desired_width(f32::INFINITY),
+                    );
+                });
+            });
             ui.add_space(theme.spacing.xs);
 
-            field_label(ui, &labels.url, theme);
-            ui.add(
-                egui::Label::new(
-                    RichText::new(&prompt.url)
-                        .monospace()
-                        .color(theme.palette.muted),
-                )
-                .truncate(),
-            )
-            .on_hover_text(&prompt.url);
+            ui.horizontal(|ui| {
+                let extension_width = 96.0;
+                let name_width =
+                    (ui.available_width() - extension_width - theme.spacing.sm).max(120.0);
+                ui.vertical(|ui| {
+                    field_label(ui, &labels.file_name, theme);
+                    let mut name = prompt.file_name.clone();
+                    let name_response = ui.add(
+                        egui::TextEdit::singleline(&mut name)
+                            .desired_width(name_width)
+                            .hint_text(labels.file_name.clone()),
+                    );
+                    if focus {
+                        name_response.request_focus();
+                    }
+                    if name_response.changed() {
+                        prompt.set_file_name(&name);
+                    }
+                });
+                ui.add_space(theme.spacing.sm);
+                ui.vertical(|ui| {
+                    field_label(ui, &labels.extension, theme);
+                    let mut extension = prompt.extension.clone();
+                    let extension_response = ui.add(
+                        egui::TextEdit::singleline(&mut extension).desired_width(extension_width),
+                    );
+                    if extension_response.changed() {
+                        prompt.set_extension(&extension);
+                    }
+                });
+            });
             ui.add_space(theme.spacing.xs);
 
             field_label(ui, &labels.size, theme);
@@ -89,13 +117,18 @@ pub fn show(
             ui.add_space(theme.spacing.xs);
 
             field_label(ui, &labels.location, theme);
-            let mut location = prompt.destination.display().to_string();
-            let loc_response =
-                ui.add(egui::TextEdit::singleline(&mut location).desired_width(f32::INFINITY));
-            let loc_changed = loc_response.changed();
-            if loc_changed {
-                prompt.set_destination(&location);
-            }
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(&labels.change_folder).clicked() {
+                        action = DialogAction::PickFolder;
+                    }
+                    let mut location = prompt.directory.display().to_string();
+                    ui.add_enabled(
+                        false,
+                        egui::TextEdit::singleline(&mut location).desired_width(f32::INFINITY),
+                    );
+                });
+            });
             ui.add_space(theme.spacing.sm);
 
             ui.horizontal(|ui| {

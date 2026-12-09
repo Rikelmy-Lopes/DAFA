@@ -14,6 +14,7 @@ use dafa_core::{
 use eframe::egui;
 
 use crate::download_prompt::DownloadPrompt;
+use crate::folder_picker::FolderPicker;
 
 const TOAST_LIFETIME: Duration = Duration::from_secs(4);
 
@@ -119,6 +120,7 @@ pub struct ViewModel {
     current_url: String,
     browser_commands: Vec<BrowserCommand>,
     pending_download: Option<DownloadPrompt>,
+    folder_picker: FolderPicker,
     dialog_focus: bool,
     confirmation: Option<DownloadAction>,
     toast: Option<Toast>,
@@ -163,6 +165,7 @@ impl ViewModel {
             current_url: String::new(),
             browser_commands: Vec::new(),
             pending_download: None,
+            folder_picker: FolderPicker::new(),
             dialog_focus: false,
             confirmation: None,
             toast: None,
@@ -358,7 +361,7 @@ impl ViewModel {
     pub fn download_url(&mut self, url: String) {
         let file_name = suggest_file_name(&url);
         let mut prompt = DownloadPrompt::new(url, file_name, None, &self.downloads_dir);
-        match self.service.available_destination(&prompt.destination) {
+        match self.service.available_destination(&prompt.destination()) {
             Ok(destination) => prompt.set_destination_path(destination),
             Err(error) => self.show_toast(error_key(&error), ToastKind::Error),
         }
@@ -381,8 +384,9 @@ impl ViewModel {
         let Some(prompt) = self.pending_download.take() else {
             return;
         };
+        let destination = prompt.destination();
         self.dispatch(
-            Box::new(QueueDownload::new(prompt.url, prompt.destination)),
+            Box::new(QueueDownload::new(prompt.url, destination)),
             Some("status.capture_added"),
             None,
         );
@@ -391,6 +395,29 @@ impl ViewModel {
     /// Discards the pending download without touching the queue.
     pub fn cancel_pending_download(&mut self) {
         self.pending_download = None;
+    }
+
+    /// Opens the native folder picker for the pending download only.
+    pub fn choose_pending_folder(&mut self) {
+        let Some(prompt) = self.pending_download.as_ref() else {
+            return;
+        };
+        let initial = prompt.directory.clone();
+        self.folder_picker.open(&initial);
+    }
+
+    /// Applies a folder chosen by the native picker to the pending download.
+    fn apply_chosen_folder(&mut self) {
+        let Some(directory) = self.folder_picker.take_choice() else {
+            return;
+        };
+        let Some(prompt) = self.pending_download.as_mut() else {
+            return;
+        };
+        prompt.set_directory(directory);
+        if let Ok(available) = self.service.available_destination(&prompt.destination()) {
+            prompt.set_destination_path(available);
+        }
     }
 
     /// Queues one scan result for download.
@@ -441,6 +468,7 @@ impl ViewModel {
 
     /// Polls events, command outcomes and browser messages.
     pub fn poll(&mut self) {
+        self.apply_chosen_folder();
         let mut refresh = false;
         let events: Vec<DomainEvent> = self.events.try_iter().collect();
         for event in events {

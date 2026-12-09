@@ -2,6 +2,7 @@
 
 mod app;
 mod download_prompt;
+mod folder_picker;
 mod scanners;
 mod theme;
 mod ui;

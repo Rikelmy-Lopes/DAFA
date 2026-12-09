@@ -220,7 +220,8 @@ impl DafaApp {
         let mut close_requested = false;
         context.show_viewport_immediate(
             egui::ViewportId::from_hash_of("download-dialog"),
-            dialog_viewport(context, &labels.title, egui::vec2(560.0, 380.0)).with_resizable(false),
+            dialog_viewport(context, &labels.title, egui::vec2(560.0, 380.0), false)
+                .with_resizable(false),
             |ui, _class| {
                 close_requested = ui.input(|input| input.viewport().close_requested());
                 egui::Frame::central_panel(ui.style()).show(ui, |ui| {
@@ -236,6 +237,7 @@ impl DafaApp {
         };
         match action {
             DialogAction::Start => self.view_model.start_pending_download(),
+            DialogAction::PickFolder => self.view_model.choose_pending_folder(),
             DialogAction::Cancel => self.view_model.cancel_pending_download(),
             DialogAction::None => {}
         }
@@ -246,7 +248,7 @@ impl DafaApp {
         let mut close_requested = false;
         context.show_viewport_immediate(
             egui::ViewportId::from_hash_of("scan-dialog"),
-            dialog_viewport(context, &title, egui::vec2(680.0, 520.0)).with_resizable(true),
+            dialog_viewport(context, &title, egui::vec2(680.0, 520.0), true).with_resizable(true),
             |ui, _class| {
                 close_requested = ui.input(|input| input.viewport().close_requested());
                 egui::Frame::central_panel(ui.style()).show(ui, |ui| {
@@ -265,16 +267,21 @@ impl DafaApp {
 ///
 /// A native child webview always paints above the egui surface, so a dialog
 /// drawn in the main window would be covered by it. A separate native window
-/// is composed above the child and needs no webview hiding.
+/// is composed above the child and needs no webview hiding. `always_on_top`
+/// keeps the window above the main window; the download dialog disables it so
+/// the native folder picker can open in front.
 fn dialog_viewport(
     context: &egui::Context,
     title: &str,
     size: egui::Vec2,
+    always_on_top: bool,
 ) -> egui::ViewportBuilder {
-    let builder = egui::ViewportBuilder::default()
+    let mut builder = egui::ViewportBuilder::default()
         .with_title(title.to_owned())
-        .with_inner_size(size)
-        .with_always_on_top();
+        .with_inner_size(size);
+    if always_on_top {
+        builder = builder.with_always_on_top();
+    }
     match context.input(|input| input.viewport().outer_rect) {
         Some(parent) => builder.with_position(parent.center() - size * 0.5),
         None => builder,
@@ -289,11 +296,14 @@ impl eframe::App for DafaApp {
 
         let labels = DialogLabels {
             title: self.view_model.t("download.dialog.title"),
-            file_name: self.view_model.t("download.dialog.file_name"),
             url: self.view_model.t("download.dialog.url"),
+            copy: self.view_model.t("download.dialog.copy"),
+            file_name: self.view_model.t("download.dialog.file_name"),
+            extension: self.view_model.t("download.dialog.extension"),
             size: self.view_model.t("download.dialog.size"),
             size_unknown: self.view_model.t("download.dialog.size_unknown"),
             location: self.view_model.t("download.dialog.location"),
+            change_folder: self.view_model.t("download.dialog.change_folder"),
             start: self.view_model.t("download.dialog.start"),
             cancel: self.view_model.t("download.dialog.cancel"),
         };
