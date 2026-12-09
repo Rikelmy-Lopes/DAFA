@@ -208,14 +208,10 @@ impl DafaApp {
 
     fn show_scan_dialog(&mut self, context: &egui::Context, theme: &Theme, labels: &DialogLabels) {
         let title = self.view_model.t("browser.scan_modal.title");
-        // The download dialog needs the native folder picker to open in front,
-        // so the scan window stops being always-on-top while that dialog is up.
-        let always_on_top = !self.view_model.download_dialog_open();
         let mut close_requested = false;
         context.show_viewport_immediate(
             egui::ViewportId::from_hash_of("scan-dialog"),
-            dialog_viewport(context, &title, egui::vec2(680.0, 520.0), always_on_top)
-                .with_resizable(true),
+            dialog_viewport(context, &title, egui::vec2(680.0, 520.0)).with_resizable(true),
             |ui, _class| {
                 close_requested = ui.input(|input| input.viewport().close_requested());
                 egui::Frame::central_panel(ui.style()).show(ui, |ui| {
@@ -242,9 +238,6 @@ fn show_download_dialog(
     labels: &DialogLabels,
 ) {
     let focus = view_model.take_dialog_focus();
-    // The folder picker is a native window without a parent, so the download
-    // dialog must drop out of always-on-top while the picker is open.
-    let always_on_top = !view_model.folder_picker_open();
     let Some(prompt) = view_model.pending_download_mut() else {
         return;
     };
@@ -252,13 +245,7 @@ fn show_download_dialog(
     let mut close_requested = false;
     context.show_viewport_immediate(
         egui::ViewportId::from_hash_of("download-dialog"),
-        dialog_viewport(
-            context,
-            &labels.title,
-            egui::vec2(560.0, 380.0),
-            always_on_top,
-        )
-        .with_resizable(false),
+        dialog_viewport(context, &labels.title, egui::vec2(560.0, 380.0)).with_resizable(false),
         |ui, _class| {
             close_requested = ui.input(|input| input.viewport().close_requested());
             egui::Frame::central_panel(ui.style()).show(ui, |ui| {
@@ -292,28 +279,21 @@ fn show_download_dialog(
 ///
 /// A native child webview always paints above the egui surface, so a dialog
 /// drawn in the main window would be covered by it. A separate native window
-/// is composed above the child and needs no webview hiding. `always_on_top`
-/// keeps the window above the main window; the download dialog disables it so
-/// the native folder picker can open in front, and so does the scan dialog
-/// while it hosts a download dialog.
+/// is composed above the child and needs no webview hiding.
 ///
+/// The dialog uses `WindowLevel::Normal` so it stays above the main window
+/// but never above other applications (Chrome, Explorer, etc.).
 /// The position is anchored to the main window, never the scan dialog, so
 /// moving the scan dialog leaves the download dialog in place.
 fn dialog_viewport(
     context: &egui::Context,
     title: &str,
     size: egui::Vec2,
-    always_on_top: bool,
 ) -> egui::ViewportBuilder {
-    let window_level = if always_on_top {
-        egui::WindowLevel::AlwaysOnTop
-    } else {
-        egui::WindowLevel::Normal
-    };
     let builder = egui::ViewportBuilder::default()
         .with_title(title.to_owned())
         .with_inner_size(size)
-        .with_window_level(window_level);
+        .with_window_level(egui::WindowLevel::Normal);
     let anchor = context.input(|input| {
         input
             .raw

@@ -409,11 +409,6 @@ impl ViewModel {
         self.folder_picker.open(&initial);
     }
 
-    /// Returns true while the native folder picker is open.
-    pub fn folder_picker_open(&self) -> bool {
-        self.folder_picker.is_open()
-    }
-
     /// Applies a folder chosen by the native picker to the pending download.
     fn apply_chosen_folder(&mut self) {
         let Some(directory) = self.folder_picker.take_choice() else {

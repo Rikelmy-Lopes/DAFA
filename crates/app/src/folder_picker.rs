@@ -32,11 +32,6 @@ impl FolderPicker {
         self.pending = Some(receiver);
     }
 
-    /// Returns true while the native dialog is waiting for a choice.
-    pub fn is_open(&self) -> bool {
-        self.pending.is_some()
-    }
-
     /// Returns the chosen folder once the dialog closes.
     ///
     /// Returns `None` while the dialog is open and after the user cancels, so

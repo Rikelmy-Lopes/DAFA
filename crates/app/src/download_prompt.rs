@@ -57,8 +57,12 @@ impl DownloadPrompt {
     }
 
     /// Replaces the file stem, keeping the extension and directory.
+    ///
+    /// The value is stored as typed so spaces and characters that are only
+    /// invalid on disk stay visible while the user edits the field. Sanitizing
+    /// happens when [`Self::destination`] builds the final path.
     pub fn set_file_name(&mut self, value: &str) {
-        self.file_name = sanitize_file_name(value);
+        self.file_name = value.to_owned();
     }
 
     /// Replaces the extension, keeping the file stem and directory.
@@ -127,5 +131,69 @@ mod tests {
 
         assert_eq!(prompt.file_name, "README");
         assert_eq!(prompt.extension, "");
+    }
+
+    #[test]
+    fn typing_keeps_spaces_in_the_file_stem() {
+        let mut prompt = DownloadPrompt::new(
+            "https://example.test/files/archive.rar",
+            "archive.rar",
+            None,
+            Path::new("C:/Downloads"),
+        );
+
+        prompt.set_file_name("my report");
+
+        assert_eq!(prompt.file_name, "my report");
+    }
+
+    #[test]
+    fn typing_keeps_invalid_characters_visible() {
+        let mut prompt = DownloadPrompt::new(
+            "https://example.test/files/archive.rar",
+            "archive.rar",
+            None,
+            Path::new("C:/Downloads"),
+        );
+
+        prompt.set_file_name("a/b:c?d");
+
+        assert_eq!(prompt.file_name, "a/b:c?d");
+    }
+
+    #[test]
+    fn destination_sanitizes_the_typed_file_stem() {
+        let mut prompt = DownloadPrompt::new(
+            "https://example.test/files/archive.rar",
+            "archive.rar",
+            None,
+            Path::new("C:/Downloads"),
+        );
+
+        prompt.set_file_name("  my report  ");
+        prompt.set_extension("pdf");
+
+        assert_eq!(
+            prompt.destination(),
+            Path::new("C:/Downloads").join("my report.pdf")
+        );
+    }
+
+    #[test]
+    fn destination_replaces_invalid_characters_from_the_file_stem() {
+        let mut prompt = DownloadPrompt::new(
+            "https://example.test/files/archive.rar",
+            "archive.rar",
+            None,
+            Path::new("C:/Downloads"),
+        );
+
+        prompt.set_file_name("my:report");
+        prompt.set_extension("pdf");
+
+        assert_eq!(
+            prompt.destination(),
+            Path::new("C:/Downloads").join("my_report.pdf")
+        );
     }
 }
