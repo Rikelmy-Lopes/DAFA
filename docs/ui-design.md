@@ -11,7 +11,7 @@ Interface principles for the egui front end. Every screen in the app crate follo
 
 ## Screens
 
-- **Downloads** — the queue, each download's state and the actions available on it. Active on startup.
+- **Downloads** — the queue, each download's state, the actions available on it and manual entry. Active on startup.
 - **Browser** — icon navigation controls, a URL field that fills the toolbar, and link capture for the download queue.
 - **Settings** — user preferences, with save as the only primary action.
 
@@ -20,6 +20,16 @@ The top tabs follow Downloads → Browser → Settings.
 The top tab already names the screen; a screen never repeats its own title as a heading.
 
 Each screen owns one purpose and does not embed another screen's business rules.
+
+## Manual downloads
+
+The Downloads tab shows an Add download button in the top right corner, in the empty state and above the queue. The empty state offers no browser shortcut.
+
+The button opens a URL dialog with a URL field, an OK button and a Cancel button. Cancel closes the dialog without proceeding.
+
+OK validates the entered URL and inspects its source metadata: file name, extension and size when the server reports them. Inspection runs in the background and the dialog shows a pending state until it finishes. A URL that fails validation shows an error and keeps the dialog open; metadata that the server does not report stays unknown.
+
+When inspection finishes, the URL dialog closes and the download confirmation dialog opens pre-filled with the inspected link, file name, extension, size and destination folder. The confirmation dialog keeps the behaviour described under [Embedded browser](#embedded-browser): its folder stays read-only and changes only through the native folder picker, and Start, Add and Cancel work as before.
 
 ## Embedded browser
 

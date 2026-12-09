@@ -77,6 +77,9 @@ pub fn suggest_file_name(value: &str) -> String {
         return "download".to_owned();
     };
     let decoded = percent_decode_str(segment).decode_utf8_lossy();
+    // Download pages often form-encode the last segment, where `+` stands for
+    // a space. Decoding it keeps the visible file name readable.
+    let decoded = decoded.replace('+', " ");
     let name = decoded
         .rsplit(['/', '\\'])
         .next()
@@ -159,6 +162,14 @@ mod tests {
         assert_eq!(
             suggest_file_name("https://example.test/files/my%20report.pdf"),
             "my report.pdf"
+        );
+    }
+
+    #[test]
+    fn form_encoded_plus_signs_become_spaces_in_the_file_name() {
+        assert_eq!(
+            suggest_file_name("https://example.test/files/my+video+file+01.rar"),
+            "my video file 01.rar"
         );
     }
 

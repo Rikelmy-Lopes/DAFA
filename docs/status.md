@@ -22,6 +22,7 @@ The repository now contains the Rust workspace described by the design documents
 - HTTP transport with range-based resume and cooperative cancellation.
 - File extension correction on completion, using the response content type or magic bytes, so captured images open in normal viewers.
 - Browser screen, downloads screen and settings screen built from a shared theme module.
+- Manual download entry from the Downloads tab: URL dialog, background metadata inspection and a pre-filled confirmation dialog.
 - Modular page scanners behind one contract; images ship first, other file types plug in without touching existing scanners.
 - Scan dialog with a file-type filter (Images, Videos, Audio, Documents, Compressed, plus All) wired to the implemented scanners.
 - Native wry webview with page-load detection, image scanning through IPC, a scan-results modal and link capture into the download queue.

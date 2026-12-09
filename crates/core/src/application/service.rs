@@ -13,7 +13,7 @@ use crate::application::config::{Config, ThemePreference};
 use crate::application::errors::ApplicationError;
 use crate::application::events::DomainEvent;
 use crate::application::ports::{
-    Clock, DownloadStorage, DownloadTransport, IdGenerator, Logger, TransferRequest,
+    Clock, DownloadStorage, DownloadTransport, IdGenerator, Logger, SourceMetadata, TransferRequest,
 };
 use crate::application::scan::downloads::type_for_extension;
 use crate::domain::download::{Download, DownloadId, DownloadState};
@@ -186,8 +186,8 @@ impl DownloadService {
         ))
     }
 
-    /// Returns the source size when the server reports it, without downloading the body.
-    pub fn probe_size(&self, url: &str) -> Result<Option<u64>, ApplicationError> {
+    /// Inspects the source headers and returns metadata without downloading the body.
+    pub fn probe_metadata(&self, url: &str) -> Result<SourceMetadata, ApplicationError> {
         let parsed =
             Url::parse(url).map_err(|error| ApplicationError::InvalidUrl(error.to_string()))?;
         if !matches!(parsed.scheme(), "http" | "https") {
@@ -195,7 +195,7 @@ impl DownloadService {
                 parsed.scheme().to_owned(),
             ));
         }
-        Ok(self.inner.ports.transport.probe_size(parsed.as_str())?)
+        Ok(self.inner.ports.transport.probe_metadata(parsed.as_str())?)
     }
 
     /// Starts a queued download and runs its transfer to completion.

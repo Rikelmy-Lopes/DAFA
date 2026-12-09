@@ -4,12 +4,17 @@ use std::io::Read;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use reqwest::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
+use reqwest::header::{
+    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
+};
 use reqwest::StatusCode;
+
+use percent_encoding::percent_decode_str;
 
 use crate::application::media::{content_type_extension, sniff_image_extension};
 use crate::application::ports::{
-    DownloadStorage, DownloadTransport, TransferOutcome, TransferRequest, TransportError,
+    DownloadStorage, DownloadTransport, SourceMetadata, TransferOutcome, TransferRequest,
+    TransportError,
 };
 
 const CHUNK_SIZE: usize = 256 * 1024;
@@ -59,14 +64,15 @@ impl HttpTransport {
 }
 
 impl DownloadTransport for HttpTransport {
-    fn probe_size(&self, url: &str) -> Result<Option<u64>, TransportError> {
+    fn probe_metadata(&self, url: &str) -> Result<SourceMetadata, TransportError> {
         let head = self
             .client
             .head(url)
             .send()
             .map_err(|error| TransportError::Network(error.to_string()))?;
+        let head_metadata = metadata_from_headers(head.headers());
         match classify_probe(head.status(), head.headers()) {
-            ProbeResponse::Size(size) => return Ok(Some(size)),
+            ProbeResponse::Size(size) => return Ok(head_metadata.with_size(Some(size))),
             ProbeResponse::Failed(status) => return Err(TransportError::HttpStatus(status)),
             ProbeResponse::RetryRange => {}
         }
@@ -79,10 +85,11 @@ impl DownloadTransport for HttpTransport {
             .header(RANGE, "bytes=0-0")
             .send()
             .map_err(|error| TransportError::Network(error.to_string()))?;
+        let ranged_metadata = metadata_from_headers(ranged.headers());
         match classify_probe(ranged.status(), ranged.headers()) {
-            ProbeResponse::Size(size) => Ok(Some(size)),
+            ProbeResponse::Size(size) => Ok(ranged_metadata.with_size(Some(size))),
             ProbeResponse::Failed(status) => Err(TransportError::HttpStatus(status)),
-            ProbeResponse::RetryRange => Ok(None),
+            ProbeResponse::RetryRange => Ok(ranged_metadata),
         }
     }
 
@@ -203,6 +210,56 @@ fn response_total(headers: &reqwest::header::HeaderMap, offset: u64) -> Option<u
 fn parse_content_range_total(value: &str) -> Option<u64> {
     let (_, total) = value.rsplit_once('/')?;
     total.trim().parse().ok()
+}
+
+/// Reads the file name and content-type extension from response headers.
+fn metadata_from_headers(headers: &reqwest::header::HeaderMap) -> SourceMetadata {
+    SourceMetadata {
+        size_bytes: None,
+        file_name: headers
+            .get(CONTENT_DISPOSITION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(content_disposition_file_name),
+        extension: headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(content_type_extension)
+            .map(str::to_owned),
+    }
+}
+
+/// Extracts a file name from a `Content-Disposition` header value.
+///
+/// The RFC 5987 `filename*` form wins over plain `filename`, which keeps
+/// non-ASCII names intact through percent decoding.
+fn content_disposition_file_name(value: &str) -> Option<String> {
+    let mut plain = None;
+    let mut encoded = None;
+    for parameter in value.split(';').skip(1) {
+        let Some((name, raw)) = parameter.split_once('=') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let raw = raw.trim();
+        match name.as_str() {
+            "filename*" => {
+                let encoded_value = raw
+                    .split_once("''")
+                    .map(|(_, encoded)| encoded)
+                    .unwrap_or(raw);
+                let decoded = percent_decode_str(encoded_value).decode_utf8_lossy();
+                encoded = Some(decoded.trim_matches('"').to_owned());
+            }
+            "filename" => {
+                plain = Some(raw.trim_matches('"').to_owned());
+            }
+            _ => {}
+        }
+    }
+    encoded
+        .or(plain)
+        .filter(|name| !name.trim().is_empty())
+        .map(|name| name.trim().replace('+', " "))
 }
 
 /// Outcome of reading the size headers of one probe response.
@@ -338,5 +395,71 @@ mod tests {
             classify_probe(StatusCode::FORBIDDEN, &headers(&[])),
             ProbeResponse::Failed(403)
         ));
+    }
+
+    #[test]
+    fn metadata_reads_a_quoted_disposition_file_name() {
+        let headers = headers(&[(
+            "content-disposition",
+            "attachment; filename=\"archive.rar\"",
+        )]);
+
+        assert_eq!(
+            metadata_from_headers(&headers).file_name,
+            Some("archive.rar".to_owned())
+        );
+    }
+
+    #[test]
+    fn metadata_prefers_the_encoded_disposition_file_name() {
+        let headers = headers(&[(
+            "content-disposition",
+            "attachment; filename=\"fallback.txt\"; filename*=UTF-8''my%20report.pdf",
+        )]);
+
+        assert_eq!(
+            metadata_from_headers(&headers).file_name,
+            Some("my report.pdf".to_owned())
+        );
+    }
+
+    #[test]
+    fn metadata_decodes_form_encoded_plus_signs_in_the_file_name() {
+        let headers = headers(&[(
+            "content-disposition",
+            "attachment; filename=\"my+video+file+01.rar\"",
+        )]);
+
+        assert_eq!(
+            metadata_from_headers(&headers).file_name,
+            Some("my video file 01.rar".to_owned())
+        );
+    }
+
+    #[test]
+    fn metadata_reads_the_content_type_extension() {
+        let headers = headers(&[("content-type", "application/pdf")]);
+
+        assert_eq!(
+            metadata_from_headers(&headers).extension,
+            Some("pdf".to_owned())
+        );
+    }
+
+    #[test]
+    fn metadata_without_disposition_has_no_file_name() {
+        let headers = headers(&[("content-type", "image/png")]);
+
+        assert_eq!(metadata_from_headers(&headers).file_name, None);
+    }
+
+    #[test]
+    fn probe_size_is_replaced_by_metadata_size() {
+        let metadata = SourceMetadata {
+            size_bytes: Some(1),
+            ..SourceMetadata::default()
+        };
+
+        assert_eq!(metadata.with_size(Some(2048)).size_bytes, Some(2048));
     }
 }

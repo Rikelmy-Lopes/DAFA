@@ -5,10 +5,11 @@ use eframe::egui::{self, RichText};
 
 use crate::theme::Theme;
 use crate::ui::common::{primary_button, state_color, state_key};
-use crate::viewmodel::{file_name, DownloadAction, Screen, ViewModel};
+use crate::viewmodel::{file_name, DownloadAction, ViewModel};
 
 /// Renders the download queue.
 pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
+    show_toolbar(ui, view_model);
     if view_model.downloads().is_empty() {
         show_empty(ui, view_model, theme);
         return;
@@ -24,7 +25,21 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
     show_confirmation(ui, view_model, theme);
 }
 
-fn show_empty(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
+fn show_toolbar(ui: &mut egui::Ui, view_model: &mut ViewModel) {
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(primary_button(view_model.t("downloads.add")))
+                .clicked()
+            {
+                view_model.open_manual_dialog();
+            }
+        });
+    });
+    ui.add_space(ui.spacing().item_spacing.y);
+}
+
+fn show_empty(ui: &mut egui::Ui, view_model: &ViewModel, theme: &Theme) {
     ui.add_space(theme.spacing.xl);
     ui.label(
         RichText::new(view_model.t("downloads.empty.title"))
@@ -32,13 +47,6 @@ fn show_empty(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
             .strong(),
     );
     ui.label(RichText::new(view_model.t("downloads.empty.body")).color(theme.palette.muted));
-    ui.add_space(theme.spacing.md);
-    if ui
-        .add(primary_button(view_model.t("nav.browser")))
-        .clicked()
-    {
-        view_model.set_screen(Screen::Browser);
-    }
 }
 
 fn show_row(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme, download: &Download) {

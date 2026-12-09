@@ -13,6 +13,7 @@ use eframe::egui::{self, RichText};
 use crate::theme::{self, Theme};
 use crate::ui;
 use crate::ui::download_dialog::{show, DialogAction, DialogLabels};
+use crate::ui::manual_url_dialog::{self, ManualUrlAction, ManualUrlLabels};
 use crate::viewmodel::{BrowserCommand, Screen, ToastKind, ViewModel};
 use crate::webview::BrowserWebView;
 
@@ -183,14 +184,62 @@ impl DafaApp {
     }
 
     /// Renders dialogs in their own native windows, above the child webview.
-    fn show_overlays(&mut self, context: &egui::Context, theme: &Theme, labels: &DialogLabels) {
-        if self.view_model.screen() != Screen::Browser {
+    fn show_overlays(
+        &mut self,
+        context: &egui::Context,
+        theme: &Theme,
+        labels: &DialogLabels,
+        manual_labels: &ManualUrlLabels,
+    ) {
+        if self.view_model.manual_dialog_open() {
+            self.show_manual_dialog(context, theme, manual_labels);
+        }
+        if self.view_model.screen() == Screen::Browser && self.view_model.scan_modal_open() {
+            self.show_scan_dialog(context, theme, labels);
             return;
         }
-        if self.view_model.scan_modal_open() {
-            self.show_scan_dialog(context, theme, labels);
-        } else if self.view_model.download_dialog_open() {
+        if self.view_model.download_dialog_open() {
             show_download_dialog(context, &mut self.view_model, theme, labels);
+        }
+    }
+
+    fn show_manual_dialog(
+        &mut self,
+        context: &egui::Context,
+        theme: &Theme,
+        labels: &ManualUrlLabels,
+    ) {
+        let focus = self.view_model.take_manual_dialog_focus();
+        let pending = self.view_model.manual_lookup_pending();
+        let mut action = ManualUrlAction::None;
+        let mut close_requested = false;
+        context.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("manual-url-dialog"),
+            dialog_viewport(context, &labels.title, egui::vec2(520.0, 210.0)).with_resizable(false),
+            |ui, _class| {
+                close_requested = ui.input(|input| input.viewport().close_requested());
+                egui::Frame::central_panel(ui.style()).show(ui, |ui| {
+                    action = manual_url_dialog::show(
+                        ui,
+                        self.view_model.manual_url_mut(),
+                        pending,
+                        labels,
+                        theme,
+                        focus,
+                    );
+                });
+            },
+        );
+
+        let action = if close_requested {
+            ManualUrlAction::Cancel
+        } else {
+            action
+        };
+        match action {
+            ManualUrlAction::Ok => self.view_model.submit_manual_url(),
+            ManualUrlAction::Cancel => self.view_model.cancel_manual_dialog(),
+            ManualUrlAction::None => {}
         }
     }
 
@@ -317,6 +366,14 @@ impl eframe::App for DafaApp {
             add: self.view_model.t("download.dialog.add"),
             cancel: self.view_model.t("download.dialog.cancel"),
         };
+        let manual_labels = ManualUrlLabels {
+            title: self.view_model.t("download.url_dialog.title"),
+            url: self.view_model.t("download.url_dialog.url"),
+            placeholder: self.view_model.t("download.url_dialog.placeholder"),
+            inspecting: self.view_model.t("download.url_dialog.inspecting"),
+            ok: self.view_model.t("download.url_dialog.ok"),
+            cancel: self.view_model.t("download.url_dialog.cancel"),
+        };
 
         self.navigation(ui, &theme);
         ui.separator();
@@ -335,7 +392,7 @@ impl eframe::App for DafaApp {
         });
 
         self.sync_webview(ui.ctx(), frame, browser_rect);
-        self.show_overlays(ui.ctx(), &theme, &labels);
+        self.show_overlays(ui.ctx(), &theme, &labels, &manual_labels);
     }
 
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {

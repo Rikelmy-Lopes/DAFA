@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use dafa_core::{
     compose_file_name, destination_in, sanitize_extension, sanitize_file_name, split_file_name,
-    FileLink,
+    suggest_file_name, FileLink, SourceMetadata,
 };
 
 /// Everything the confirmation dialog needs before a download is queued.
@@ -48,6 +48,29 @@ impl DownloadPrompt {
             None,
             downloads_dir,
         )
+    }
+
+    /// Builds a prompt from an entered URL and the metadata its server reported.
+    ///
+    /// A missing file name falls back to the URL path. A reported extension
+    /// fills the field only when the chosen name does not already carry one.
+    pub fn from_source(
+        url: impl Into<String>,
+        metadata: &SourceMetadata,
+        downloads_dir: &Path,
+    ) -> Self {
+        let url = url.into();
+        let file_name = metadata
+            .file_name
+            .clone()
+            .unwrap_or_else(|| suggest_file_name(&url));
+        let mut prompt = Self::new(url, file_name, metadata.size_bytes, downloads_dir);
+        if prompt.extension.is_empty() {
+            if let Some(extension) = &metadata.extension {
+                prompt.set_extension(extension);
+            }
+        }
+        prompt
     }
 
     /// Returns the final destination built from directory, stem and extension.
@@ -230,5 +253,67 @@ mod tests {
             prompt.destination(),
             Path::new("C:/Downloads").join("my_report.pdf")
         );
+    }
+
+    fn metadata(
+        file_name: Option<&str>,
+        extension: Option<&str>,
+        size: Option<u64>,
+    ) -> SourceMetadata {
+        SourceMetadata {
+            size_bytes: size,
+            file_name: file_name.map(str::to_owned),
+            extension: extension.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn manual_source_prefills_reported_name_extension_size_and_folder() {
+        let prompt = DownloadPrompt::from_source(
+            "https://example.test/download?id=7",
+            &metadata(Some("report.pdf"), Some("pdf"), Some(2048)),
+            Path::new("C:/Downloads"),
+        );
+
+        assert_eq!(prompt.url, "https://example.test/download?id=7");
+        assert_eq!(prompt.file_name, "report");
+        assert_eq!(prompt.extension, "pdf");
+        assert_eq!(prompt.size_bytes, Some(2048));
+        assert_eq!(prompt.directory, Path::new("C:/Downloads"));
+    }
+
+    #[test]
+    fn manual_source_falls_back_to_the_url_file_name() {
+        let prompt = DownloadPrompt::from_source(
+            "https://example.test/files/archive.rar",
+            &SourceMetadata::default(),
+            Path::new("C:/Downloads"),
+        );
+
+        assert_eq!(prompt.file_name, "archive");
+        assert_eq!(prompt.extension, "rar");
+    }
+
+    #[test]
+    fn manual_source_fills_a_missing_extension_from_the_content_type() {
+        let prompt = DownloadPrompt::from_source(
+            "https://example.test/download",
+            &metadata(Some("report"), Some("pdf"), None),
+            Path::new("C:/Downloads"),
+        );
+
+        assert_eq!(prompt.file_name, "report");
+        assert_eq!(prompt.extension, "pdf");
+    }
+
+    #[test]
+    fn manual_source_keeps_the_reported_name_extension() {
+        let prompt = DownloadPrompt::from_source(
+            "https://example.test/download",
+            &metadata(Some("photo.jpg"), Some("png"), None),
+            Path::new("C:/Downloads"),
+        );
+
+        assert_eq!(prompt.extension, "jpg");
     }
 }

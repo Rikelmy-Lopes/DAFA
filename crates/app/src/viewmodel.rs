@@ -9,7 +9,8 @@ use dafa_core::{
     normalize_url, propose_files, suggest_file_name, ApplicationError, CancelDownload, Command,
     CommandDispatcher, Config, DiscoveredFile, DomainEvent, Download, DownloadId, DownloadService,
     FileLink, FileType, PauseDownload, QueueAndStartDownload, QueueDownload, RemoveDownload,
-    ResumeDownload, RetryDownload, SaveSettings, ScanFilter, StartDownload, TranslationProvider,
+    ResumeDownload, RetryDownload, SaveSettings, ScanFilter, SourceMetadata, StartDownload,
+    TranslationProvider,
 };
 use eframe::egui;
 
@@ -42,7 +43,15 @@ pub enum BrowserCommand {
 pub enum BrowserMessage {
     Scan(Vec<DiscoveredFile>),
     DownloadRequested(String),
-    SizeProbed { url: String, size: u64 },
+    SizeProbed {
+        url: String,
+        size: u64,
+    },
+    ManualProbed {
+        request: u64,
+        url: String,
+        result: Result<SourceMetadata, ApplicationError>,
+    },
     Loaded(String),
     LoadStarted,
 }
@@ -122,6 +131,11 @@ pub struct ViewModel {
     current_url: String,
     browser_commands: Vec<BrowserCommand>,
     pending_download: Option<DownloadPrompt>,
+    manual_dialog_open: bool,
+    manual_url: String,
+    manual_lookup_pending: bool,
+    manual_dialog_focus: bool,
+    manual_request: u64,
     folder_picker: FolderPicker,
     dialog_focus: bool,
     confirmation: Option<DownloadAction>,
@@ -168,6 +182,11 @@ impl ViewModel {
             current_url: String::new(),
             browser_commands: Vec::new(),
             pending_download: None,
+            manual_dialog_open: false,
+            manual_url: String::new(),
+            manual_lookup_pending: false,
+            manual_dialog_focus: false,
+            manual_request: 0,
             folder_picker: FolderPicker::new(),
             dialog_focus: false,
             confirmation: None,
@@ -366,6 +385,66 @@ impl ViewModel {
         self.pending_download.is_some()
     }
 
+    /// Opens the manual URL dialog with an empty field.
+    pub fn open_manual_dialog(&mut self) {
+        self.manual_request = self.manual_request.wrapping_add(1);
+        self.manual_url.clear();
+        self.manual_lookup_pending = false;
+        self.manual_dialog_open = true;
+        self.manual_dialog_focus = true;
+    }
+
+    /// Returns true when the manual URL dialog is visible.
+    pub fn manual_dialog_open(&self) -> bool {
+        self.manual_dialog_open
+    }
+
+    /// Returns the URL field of the manual dialog.
+    pub fn manual_url_mut(&mut self) -> &mut String {
+        &mut self.manual_url
+    }
+
+    /// Returns true while the entered URL is being inspected.
+    pub fn manual_lookup_pending(&self) -> bool {
+        self.manual_lookup_pending
+    }
+
+    /// Returns true once after the manual dialog opens, to request keyboard focus.
+    pub fn take_manual_dialog_focus(&mut self) -> bool {
+        std::mem::take(&mut self.manual_dialog_focus)
+    }
+
+    /// Closes the manual dialog without inspecting the URL.
+    pub fn cancel_manual_dialog(&mut self) {
+        self.manual_request = self.manual_request.wrapping_add(1);
+        self.manual_dialog_open = false;
+        self.manual_lookup_pending = false;
+    }
+
+    /// Validates the entered URL and inspects its metadata in the background.
+    pub fn submit_manual_url(&mut self) {
+        if self.manual_lookup_pending {
+            return;
+        }
+        let Some(url) = normalize_url(&self.manual_url) else {
+            self.show_toast("error.invalid_url", ToastKind::Error);
+            return;
+        };
+        self.manual_lookup_pending = true;
+        self.manual_request = self.manual_request.wrapping_add(1);
+        let request = self.manual_request;
+        let service = Arc::clone(&self.service);
+        let sender = self.scan_sender.clone();
+        std::thread::spawn(move || {
+            let result = service.probe_metadata(&url);
+            let _ = sender.send(BrowserMessage::ManualProbed {
+                request,
+                url,
+                result,
+            });
+        });
+    }
+
     /// Opens the confirmation dialog for one captured download URL.
     pub fn download_url(&mut self, url: String) {
         let file_name = suggest_file_name(&url);
@@ -373,16 +452,35 @@ impl ViewModel {
         self.open_download_prompt(prompt);
     }
 
+    /// Closes the URL dialog and opens the confirmation dialog from the lookup.
+    fn finish_manual_lookup(&mut self, url: String, metadata: SourceMetadata) {
+        self.manual_dialog_open = false;
+        let prompt = DownloadPrompt::from_source(url, &metadata, &self.downloads_dir);
+        self.open_resolved_prompt(prompt);
+    }
+
     /// Opens the dialog, resolves a free destination and starts the size probe.
     fn open_download_prompt(&mut self, mut prompt: DownloadPrompt) {
-        match self.service.available_destination(&prompt.destination()) {
-            Ok(destination) => prompt.set_destination_path(destination),
-            Err(error) => self.show_toast(error_key(&error), ToastKind::Error),
-        }
+        self.resolve_destination(&mut prompt);
         let url = prompt.url.clone();
         self.pending_download = Some(prompt);
         self.dialog_focus = true;
         self.request_size_probe(url);
+    }
+
+    /// Opens a prompt whose source metadata is already known, without probing again.
+    fn open_resolved_prompt(&mut self, mut prompt: DownloadPrompt) {
+        self.resolve_destination(&mut prompt);
+        self.pending_download = Some(prompt);
+        self.dialog_focus = true;
+    }
+
+    /// Replaces the prompt destination with a free one when the disk is reachable.
+    fn resolve_destination(&mut self, prompt: &mut DownloadPrompt) {
+        match self.service.available_destination(&prompt.destination()) {
+            Ok(destination) => prompt.set_destination_path(destination),
+            Err(error) => self.show_toast(error_key(&error), ToastKind::Error),
+        }
     }
 
     /// Probes the source size in the background so the dialog never blocks.
@@ -390,8 +488,10 @@ impl ViewModel {
         let service = Arc::clone(&self.service);
         let sender = self.scan_sender.clone();
         std::thread::spawn(move || {
-            if let Ok(Some(size)) = service.probe_size(&url) {
-                let _ = sender.send(BrowserMessage::SizeProbed { url, size });
+            if let Ok(metadata) = service.probe_metadata(&url) {
+                if let Some(size) = metadata.size_bytes {
+                    let _ = sender.send(BrowserMessage::SizeProbed { url, size });
+                }
             }
         });
     }
@@ -572,6 +672,26 @@ impl ViewModel {
                 BrowserMessage::SizeProbed { url, size } => {
                     if let Some(prompt) = self.pending_download.as_mut() {
                         prompt.apply_probed_size(&url, size);
+                    }
+                }
+                BrowserMessage::ManualProbed {
+                    request,
+                    url,
+                    result,
+                } => {
+                    if request != self.manual_request || !self.manual_dialog_open {
+                        continue;
+                    }
+                    self.manual_lookup_pending = false;
+                    match result {
+                        Ok(metadata) => self.finish_manual_lookup(url, metadata),
+                        Err(error) => match error {
+                            ApplicationError::InvalidUrl(_)
+                            | ApplicationError::UnsupportedScheme(_) => {
+                                self.show_toast(error_key(&error), ToastKind::Error);
+                            }
+                            _ => self.finish_manual_lookup(url, SourceMetadata::default()),
+                        },
                     }
                 }
             }

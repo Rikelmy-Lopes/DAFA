@@ -33,6 +33,25 @@ pub enum StorageError {
     MissingFileName,
 }
 
+/// Metadata a server reports before a transfer starts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceMetadata {
+    /// Total size when the server reports it.
+    pub size_bytes: Option<u64>,
+    /// File name from the response disposition, when present.
+    pub file_name: Option<String>,
+    /// Extension inferred from the response content type, without the leading dot.
+    pub extension: Option<String>,
+}
+
+impl SourceMetadata {
+    /// Returns the same metadata with the given size.
+    pub fn with_size(mut self, size_bytes: Option<u64>) -> Self {
+        self.size_bytes = size_bytes;
+        self
+    }
+}
+
 /// Asynchronous-friendly transfer abstraction with resume and cancellation.
 pub trait DownloadTransport: Send + Sync {
     /// Transfers one source to its destination, reporting progress and honouring cancellation.
@@ -43,11 +62,11 @@ pub trait DownloadTransport: Send + Sync {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<TransferOutcome, TransportError>;
 
-    /// Returns the source size when the server reports it, without downloading the body.
+    /// Inspects the source headers without downloading the body.
     ///
-    /// Adapters that cannot probe a size return `None`; the caller treats it as unknown.
-    fn probe_size(&self, _url: &str) -> Result<Option<u64>, TransportError> {
-        Ok(None)
+    /// Adapters that cannot inspect a source return the default metadata.
+    fn probe_metadata(&self, _url: &str) -> Result<SourceMetadata, TransportError> {
+        Ok(SourceMetadata::default())
     }
 }
 
