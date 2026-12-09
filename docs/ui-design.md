@@ -11,9 +11,11 @@ Interface principles for the egui front end. Every screen in the app crate follo
 
 ## Screens
 
+- **Downloads** — the queue, each download's state and the actions available on it. Active on startup.
 - **Browser** — icon navigation controls, a URL field that fills the toolbar, and link capture for the download queue.
-- **Downloads** — the queue, each download's state and the actions available on it.
 - **Settings** — user preferences, with save as the only primary action.
+
+The top tabs follow Downloads → Browser → Settings.
 
 The top tab already names the screen; a screen never repeats its own title as a heading.
 
@@ -21,7 +23,9 @@ Each screen owns one purpose and does not embed another screen's business rules.
 
 ## Embedded browser
 
+- **Starts on Google.** The webview initialises at `https://www.google.com`.
 - **Any URL loads.** The embedded webview navigates to any URL the user enters. No allowlist blocks navigation.
+- **Loading is visible.** The Browser tab shows a loading spinner while the page loads and hides it when loading finishes.
 - **Capture follows page load.** When navigation finishes, the app scans the loaded page for file links and offers them to the download queue.
 - **Scanners are modular.** Each file type has its own page scanner behind one shared contract. Images ship first; videos, audio, documents and compressed files plug in without changing existing scanners.
 - **Filter by type.** The scan dialog has a filter control with one checkbox per file type plus an All option. All checkboxes stay in sync with the current selection. Only types with an implemented scanner produce results; the remaining types are marked as coming soon.
@@ -29,7 +33,7 @@ Each screen owns one purpose and does not embed another screen's business rules.
 
 Scan results are proposals, never automatic downloads. The user chooses which links to queue.
 
-The Download action opens the download confirmation dialog pre-filled with the selected file: its source URL, its stem and extension, and the current download folder. The folder stays read-only and changes only through the native folder picker. The scan dialog stays behind the download dialog and closes only when the download starts.
+The Download action opens the download confirmation dialog pre-filled with the selected file: its source URL, its stem and extension, and the current download folder. The folder stays read-only and changes only through the native folder picker. The dialog offers Start, Add and Cancel. Start adds the file and starts it when the queue is not full; otherwise the file stays queued. Add queues the file without starting it. Both close the dialog and the scan dialog; Cancel closes the download dialog without adding anything.
 
 The modal keeps long links out of the way: each URL is shortened in the middle and never wraps, so the list stays readable. The full URL appears in a tooltip and is used verbatim when the user downloads.
 

@@ -61,15 +61,18 @@ impl DafaApp {
     fn navigation(&mut self, ui: &mut egui::Ui, theme: &Theme) {
         ui.horizontal(|ui| {
             for (screen, key) in [
-                (Screen::Browser, "nav.browser"),
                 (Screen::Downloads, "nav.downloads"),
+                (Screen::Browser, "nav.browser"),
                 (Screen::Settings, "nav.settings"),
             ] {
                 let selected = self.view_model.screen() == screen;
-                if ui
+                let clicked = ui
                     .selectable_label(selected, RichText::new(self.view_model.t(key)).strong())
-                    .clicked()
-                {
+                    .clicked();
+                if screen == Screen::Browser && self.view_model.webview_loading() {
+                    ui.spinner();
+                }
+                if clicked {
                     self.view_model.set_screen(screen);
                 }
             }
@@ -85,21 +88,6 @@ impl DafaApp {
                             .strong(),
                     );
                 }
-                let active = self
-                    .view_model
-                    .downloads()
-                    .iter()
-                    .filter(|download| {
-                        matches!(download.state(), dafa_core::DownloadState::Running)
-                    })
-                    .count();
-                ui.label(
-                    RichText::new(format!(
-                        "{}: {active}",
-                        self.view_model.t("downloads.queue_summary")
-                    ))
-                    .color(theme.palette.muted),
-                );
             });
         });
     }
@@ -144,7 +132,7 @@ impl DafaApp {
         let scale = context.pixels_per_point();
         if self.webview.is_none() {
             let initial = if self.view_model.current_url().is_empty() {
-                "about:blank"
+                "https://www.google.com"
             } else {
                 self.view_model.current_url()
             };
@@ -261,6 +249,7 @@ fn show_download_dialog(
     };
     match action {
         DialogAction::Start => view_model.start_pending_download(),
+        DialogAction::Add => view_model.add_pending_download(),
         DialogAction::PickFolder => {
             // Drop out of always-on-top before the picker appears, not only on
             // the next frame.
@@ -325,6 +314,7 @@ impl eframe::App for DafaApp {
             location: self.view_model.t("download.dialog.location"),
             change_folder: self.view_model.t("download.dialog.change_folder"),
             start: self.view_model.t("download.dialog.start"),
+            add: self.view_model.t("download.dialog.add"),
             cancel: self.view_model.t("download.dialog.cancel"),
         };
 

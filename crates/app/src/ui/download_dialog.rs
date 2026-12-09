@@ -29,8 +29,10 @@ pub struct DialogLabels {
     pub location: String,
     /// Folder picker button label.
     pub change_folder: String,
-    /// Confirm button label.
+    /// Start download button label.
     pub start: String,
+    /// Add to queue without starting button label.
+    pub add: String,
     /// Dismiss button label.
     pub cancel: String,
 }
@@ -40,8 +42,10 @@ pub struct DialogLabels {
 pub enum DialogAction {
     /// The dialog is still open.
     None,
-    /// The user confirmed the shown metadata.
+    /// The user confirmed the shown metadata and wants to start immediately.
     Start,
+    /// The user wants to add to queue without starting.
+    Add,
     /// The user wants to choose a different destination folder.
     PickFolder,
     /// The user discarded the download.
@@ -141,6 +145,10 @@ pub fn show(
                         .clicked()
                     {
                         action = DialogAction::Start;
+                    }
+                    ui.add_space(theme.spacing.xs);
+                    if ui.button(&labels.add).clicked() {
+                        action = DialogAction::Add;
                     }
                 });
             });

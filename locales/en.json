@@ -36,7 +36,6 @@
   "scan.type.coming_soon": "soon",
   "browser.webview_unavailable": "The embedded browser could not start.",
   "browser.webview_disabled": "The embedded browser is disabled in settings.",
-  "browser.capture_hint": "Scan the loaded page and queue the images you want.",
   "browser.navigation_failed": "The address could not be opened.",
   "downloads.title": "Downloads",
   "downloads.empty.title": "The queue is empty",
@@ -63,7 +62,6 @@
   "downloads.remove_confirm.title": "Remove download",
   "downloads.remove_confirm.body": "The download and its files will be removed. Continue?",
   "downloads.remove_confirm.confirm": "Remove download",
-  "downloads.queue_summary": "Queue",
   "settings.title": "Settings",
   "settings.language": "Language",
   "settings.language.english": "English",
@@ -113,5 +111,6 @@
   "download.dialog.location": "Save to",
   "download.dialog.change_folder": "Change folder",
   "download.dialog.start": "Start",
+  "download.dialog.add": "Add",
   "download.dialog.cancel": "Cancel"
 }

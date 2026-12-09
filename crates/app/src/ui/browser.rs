@@ -45,7 +45,6 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) -> Opt
     });
 
     ui.add_space(theme.spacing.sm);
-    ui.label(RichText::new(view_model.t("browser.capture_hint")).color(theme.palette.muted));
 
     if !view_model.current_config().webview_enabled {
         empty_panel(ui, &view_model.t("browser.webview_disabled"), theme);

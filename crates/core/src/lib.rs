@@ -9,6 +9,7 @@ pub mod infrastructure;
 
 pub use application::commands::cancel_download::CancelDownload;
 pub use application::commands::pause_download::PauseDownload;
+pub use application::commands::queue_and_start_download::QueueAndStartDownload;
 pub use application::commands::queue_download::QueueDownload;
 pub use application::commands::remove_download::RemoveDownload;
 pub use application::commands::resume_download::ResumeDownload;

@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, SystemTime};
 use dafa_core::{
     normalize_url, propose_files, suggest_file_name, ApplicationError, CancelDownload, Command,
     CommandDispatcher, Config, DiscoveredFile, DomainEvent, Download, DownloadId, DownloadService,
-    FileLink, FileType, PauseDownload, QueueDownload, RemoveDownload, ResumeDownload,
-    RetryDownload, SaveSettings, ScanFilter, StartDownload, TranslationProvider,
+    FileLink, FileType, PauseDownload, QueueAndStartDownload, QueueDownload, RemoveDownload,
+    ResumeDownload, RetryDownload, SaveSettings, ScanFilter, StartDownload, TranslationProvider,
 };
 use eframe::egui;
 
@@ -43,6 +43,7 @@ pub enum BrowserMessage {
     Scan(Vec<DiscoveredFile>),
     DownloadRequested(String),
     Loaded(String),
+    LoadStarted,
 }
 
 /// Actions available on one download.
@@ -125,6 +126,7 @@ pub struct ViewModel {
     confirmation: Option<DownloadAction>,
     toast: Option<Toast>,
     webview_failed: bool,
+    webview_loading: bool,
     context: egui::Context,
 }
 
@@ -143,7 +145,7 @@ impl ViewModel {
         let (scan_sender, scan_receiver) = mpsc::channel();
         let downloads = service.list_downloads().unwrap_or_default();
         Self {
-            screen: Screen::Browser,
+            screen: Screen::Downloads,
             service,
             dispatcher,
             catalog,
@@ -170,6 +172,7 @@ impl ViewModel {
             confirmation: None,
             toast: None,
             webview_failed: false,
+            webview_loading: false,
             context,
         }
     }
@@ -306,6 +309,11 @@ impl ViewModel {
         self.webview_failed
     }
 
+    /// Returns true when the webview is currently loading a page.
+    pub fn webview_loading(&self) -> bool {
+        self.webview_loading
+    }
+
     /// Records a webview startup failure and shows feedback.
     pub fn report_webview_failure(&mut self) {
         self.webview_failed = true;
@@ -379,10 +387,26 @@ impl ViewModel {
         self.pending_download.as_mut()
     }
 
-    /// Queues the confirmed download with its edited metadata.
+    /// Adds the confirmed download to the queue and starts it when capacity allows.
     ///
     /// A download started from the scan results also closes the scan dialog.
     pub fn start_pending_download(&mut self) {
+        let Some(prompt) = self.pending_download.take() else {
+            return;
+        };
+        self.set_scan_modal_open(false);
+        let destination = prompt.destination();
+        self.dispatch(
+            Box::new(QueueAndStartDownload::new(prompt.url, destination)),
+            Some("status.capture_added"),
+            None,
+        );
+    }
+
+    /// Adds the confirmed download to the queue without starting it.
+    ///
+    /// A download added from the scan results also closes the scan dialog.
+    pub fn add_pending_download(&mut self) {
         let Some(prompt) = self.pending_download.take() else {
             return;
         };
@@ -512,7 +536,11 @@ impl ViewModel {
         let messages: Vec<BrowserMessage> = self.scan_receiver.try_iter().collect();
         for message in messages {
             match message {
+                BrowserMessage::LoadStarted => {
+                    self.webview_loading = true;
+                }
                 BrowserMessage::Loaded(url) => {
+                    self.webview_loading = false;
                     self.current_url = url.clone();
                     self.browser_input = url;
                 }

@@ -2,6 +2,7 @@
 
 pub mod cancel_download;
 pub mod pause_download;
+pub mod queue_and_start_download;
 pub mod queue_download;
 pub mod remove_download;
 pub mod resume_download;

@@ -82,7 +82,9 @@ impl BrowserWebView {
                 false
             })
             .with_on_page_load_handler(move |event, url| {
-                if matches!(event, PageLoadEvent::Finished) {
+                if matches!(event, PageLoadEvent::Started) {
+                    let _ = messages.send(BrowserMessage::LoadStarted);
+                } else if matches!(event, PageLoadEvent::Finished) {
                     let _ = messages.send(BrowserMessage::Loaded(url));
                 }
             });
