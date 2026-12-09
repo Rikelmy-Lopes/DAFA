@@ -29,6 +29,8 @@ Each screen owns one purpose and does not embed another screen's business rules.
 
 Scan results are proposals, never automatic downloads. The user chooses which links to queue.
 
+The Download action opens the download confirmation dialog pre-filled with the selected file: its source URL, its stem and extension, and the current download folder. The folder stays read-only and changes only through the native folder picker. The scan dialog stays behind the download dialog and closes only when the download starts.
+
 The modal keeps long links out of the way: each URL is shortened in the middle and never wraps, so the list stays readable. The full URL appears in a tooltip and is used verbatim when the user downloads.
 
 ## Visual language

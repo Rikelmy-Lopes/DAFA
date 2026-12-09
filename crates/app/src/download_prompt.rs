@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use dafa_core::{
     compose_file_name, destination_in, sanitize_extension, sanitize_file_name, split_file_name,
+    FileLink,
 };
 
 /// Everything the confirmation dialog needs before a download is queued.
@@ -39,6 +40,16 @@ impl DownloadPrompt {
         }
     }
 
+    /// Builds a prompt from a scanned file, keeping the current download folder.
+    pub fn from_file_link(link: &FileLink, downloads_dir: &Path) -> Self {
+        Self::new(
+            link.url.clone(),
+            link.file_name.clone(),
+            None,
+            downloads_dir,
+        )
+    }
+
     /// Returns the final destination built from directory, stem and extension.
     pub fn destination(&self) -> PathBuf {
         let file_name = compose_file_name(&self.file_name, &self.extension);
@@ -71,5 +82,50 @@ impl DownloadPrompt {
             self.file_name = file_name;
             self.extension = extension;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dafa_core::FileType;
+
+    use super::*;
+
+    fn link(file_name: &str) -> FileLink {
+        FileLink {
+            file_type: FileType::Compressed,
+            url: "https://example.test/files/archive.rar".to_owned(),
+            file_name: file_name.to_owned(),
+        }
+    }
+
+    #[test]
+    fn scanned_file_prefills_url_stem_extension_and_folder() {
+        let downloads_dir = Path::new("C:/Downloads");
+
+        let prompt = DownloadPrompt::from_file_link(&link("archive.rar"), downloads_dir);
+
+        assert_eq!(prompt.url, "https://example.test/files/archive.rar");
+        assert_eq!(prompt.file_name, "archive");
+        assert_eq!(prompt.extension, "rar");
+        assert_eq!(prompt.size_bytes, None);
+        assert_eq!(prompt.directory, downloads_dir);
+    }
+
+    #[test]
+    fn scanned_file_destination_stays_inside_the_download_folder() {
+        let downloads_dir = Path::new("C:/Downloads");
+
+        let prompt = DownloadPrompt::from_file_link(&link("archive.rar"), downloads_dir);
+
+        assert_eq!(prompt.destination(), downloads_dir.join("archive.rar"));
+    }
+
+    #[test]
+    fn scanned_file_without_extension_keeps_an_empty_extension() {
+        let prompt = DownloadPrompt::from_file_link(&link("README"), Path::new("C:/Downloads"));
+
+        assert_eq!(prompt.file_name, "README");
+        assert_eq!(prompt.extension, "");
     }
 }

@@ -380,10 +380,13 @@ impl ViewModel {
     }
 
     /// Queues the confirmed download with its edited metadata.
+    ///
+    /// A download started from the scan results also closes the scan dialog.
     pub fn start_pending_download(&mut self) {
         let Some(prompt) = self.pending_download.take() else {
             return;
         };
+        self.set_scan_modal_open(false);
         let destination = prompt.destination();
         self.dispatch(
             Box::new(QueueDownload::new(prompt.url, destination)),
@@ -406,6 +409,11 @@ impl ViewModel {
         self.folder_picker.open(&initial);
     }
 
+    /// Returns true while the native folder picker is open.
+    pub fn folder_picker_open(&self) -> bool {
+        self.folder_picker.is_open()
+    }
+
     /// Applies a folder chosen by the native picker to the pending download.
     fn apply_chosen_folder(&mut self) {
         let Some(directory) = self.folder_picker.take_choice() else {
@@ -420,14 +428,14 @@ impl ViewModel {
         }
     }
 
-    /// Queues one scan result for download.
+    /// Opens the confirmation dialog for one scan result, pre-filled from it.
+    ///
+    /// The scan dialog stays open behind it; it closes only when the download
+    /// starts.
     pub fn download_scan_result(&mut self, link: FileLink) {
-        let destination = self.destination_for(&link.file_name);
-        self.dispatch(
-            Box::new(QueueDownload::new(link.url, destination)),
-            Some("status.capture_added"),
-            None,
-        );
+        let prompt = DownloadPrompt::from_file_link(&link, &self.downloads_dir);
+        self.pending_download = Some(prompt);
+        self.dialog_focus = true;
     }
 
     /// Requests a download action, asking for confirmation when destructive.
@@ -559,11 +567,6 @@ impl ViewModel {
                 config,
             });
         });
-    }
-
-    fn destination_for(&self, file_name: &str) -> PathBuf {
-        self.downloads_dir
-            .join(dafa_core::sanitize_file_name(file_name))
     }
 
     fn show_toast(&mut self, key: &str, kind: ToastKind) {
