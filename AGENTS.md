@@ -43,14 +43,25 @@ cargo test
 12. **Do not edit generated output, `target/`, or lockfile by hand.**
 13. **GUI testing belongs to the user.** Never test the GUI manually: do not launch the executable, click through the window, or take screenshots. The user performs all GUI verification; agents verify only through the automated checks above.
 
+## Design principles
+
+1. **KISS.** Prefer straightforward code over clever one-liners or deep nesting. Use early returns and guard clauses to keep control flow flat.
+2. **YAGNI.** Do not build speculative abstractions or features until there is a real requirement.
+3. **DRY, with judgment.** Extract genuinely shared logic, but do not force a premature abstraction on code that only looks similar today.
+4. **Clarity and correctness first.** Performance is less important; cleverness is to be avoided.
+5. **Comment the why, not the what.** Explain trade-offs, invariants and edge cases. Keep the comment close enough to the code to stay true.
+6. **Separate the layers.** Interface, business logic and data access stay apart. See the hard rules on crates and layer direction.
+
 ## Conventions
 
 - Rust edition 2021. `snake_case` files and modules, `PascalCase` types, `SCREAMING_SNAKE_CASE` constants.
 - Prefer small structs and enums over boolean flags.
 - Public items get a doc comment that states the responsibility in one sentence.
-- Keep functions short enough to read without scrolling. Extract helpers instead of nesting.
+- Keep functions and types small, with one responsibility each. Keep functions short enough to read without scrolling; extract helpers instead of nesting.
+- Use clear, descriptive names for variables, functions and files.
+- Inject dependencies instead of constructing them inside the code. The composition root wires them; tests pass in-memory fakes.
 - Logging: `tracing` only. `info` for lifecycle, `debug` for flow, `warn` for recoverable problems, `error` for failures the user must see. Never log secrets, cookies or full URLs with query strings.
-- Tests: names describe behaviour, one assertion focus, Arrange / Act / Assert. Fake ports in memory instead of touching network or disk. Use `tempfile` for filesystem tests. Inject time and randomness. Never weaken or delete an existing test to make a change pass.
+- Tests: names describe behaviour, one assertion focus, Arrange / Act / Assert. Tests are fast, repeatable and deterministic: same result every run. Fake ports in memory instead of touching network or disk. Use `tempfile` for filesystem tests. Inject time and randomness. Never weaken or delete an existing test to make a change pass.
 
 ## Working on specific areas
 
