@@ -23,7 +23,7 @@ pub use application::dispatcher::CommandDispatcher;
 pub use application::errors::ApplicationError;
 pub use application::events::DomainEvent;
 pub use application::formatting::{
-    format_elapsed, format_progress, format_progress_with_unknown, format_size,
+    format_elapsed, format_progress, format_progress_with_unknown, format_size, format_speed,
 };
 pub use application::naming::{
     compose_file_name, destination_in, sanitize_extension, sanitize_file_name, split_file_name,

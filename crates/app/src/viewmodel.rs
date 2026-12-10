@@ -16,6 +16,7 @@ use eframe::egui;
 
 use crate::download_prompt::DownloadPrompt;
 use crate::folder_picker::FolderPicker;
+use crate::speed::SpeedTracker;
 
 const TOAST_LIFETIME: Duration = Duration::from_secs(4);
 
@@ -146,6 +147,7 @@ pub struct ViewModel {
     webview_failed: bool,
     webview_loading: bool,
     open_menu: Option<DownloadId>,
+    speeds: SpeedTracker,
     context: egui::Context,
 }
 
@@ -163,6 +165,7 @@ impl ViewModel {
         let (outcome_sender, outcomes) = mpsc::channel();
         let (scan_sender, scan_receiver) = mpsc::channel();
         let downloads = newest_first(service.list_downloads().unwrap_or_default());
+        let speeds = SpeedTracker::new(&downloads, service.now());
         Self {
             screen: Screen::Downloads,
             service,
@@ -198,6 +201,7 @@ impl ViewModel {
             webview_failed: false,
             webview_loading: false,
             open_menu: None,
+            speeds,
             context,
         }
     }
@@ -220,6 +224,11 @@ impl ViewModel {
     /// Returns the current downloads snapshot.
     pub fn downloads(&self) -> &[Download] {
         &self.downloads
+    }
+
+    /// Returns the measured transfer rate for one download.
+    pub fn speed(&self, download: &Download) -> f64 {
+        self.speeds.rate(download.id())
     }
 
     /// Returns the current time from the service clock.
@@ -656,6 +665,8 @@ impl ViewModel {
         if refresh {
             if let Ok(downloads) = self.service.list_downloads() {
                 self.downloads = newest_first(downloads);
+                let now = self.service.now();
+                self.speeds.update(&self.downloads, now);
             }
         }
         let outcomes: Vec<CommandOutcome> = self.outcomes.try_iter().collect();

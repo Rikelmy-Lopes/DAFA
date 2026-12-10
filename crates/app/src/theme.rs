@@ -57,6 +57,8 @@ pub struct Columns {
     pub progress_min: f32,
     /// Width of the elapsed-time column.
     pub elapsed: f32,
+    /// Width of the speed column.
+    pub speed: f32,
     /// Width of the state column.
     pub state: f32,
 }
@@ -161,6 +163,7 @@ impl Theme {
                     name_max: 320.0,
                     progress_min: 160.0,
                     elapsed: 120.0,
+                    speed: 120.0,
                     state: 90.0,
                 },
                 dialogs: Dialogs {

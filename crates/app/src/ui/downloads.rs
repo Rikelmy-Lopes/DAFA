@@ -1,7 +1,7 @@
 //! Downloads screen: queue rows, progress and lifecycle actions.
 
 use dafa_core::{
-    format_elapsed, format_progress_with_unknown, Download, DownloadId, DownloadState,
+    format_elapsed, format_progress_with_unknown, format_speed, Download, DownloadId, DownloadState,
 };
 use eframe::egui::{self, Id, LayerId, Order, PopupAnchor, RichText};
 
@@ -129,6 +129,7 @@ fn show_row_columns(
         trigger_rect = trigger.rect;
         show_state(ui, view_model, theme, download);
         show_elapsed(ui, view_model, theme, download);
+        show_speed(ui, view_model, theme, download);
         let columns = &theme.metrics.columns;
         let gap = ui.spacing().item_spacing.x;
         let name_width = name_width(available, columns);
@@ -352,6 +353,14 @@ fn show_elapsed(ui: &mut egui::Ui, view_model: &ViewModel, theme: &Theme, downlo
             )
             .truncate(),
         );
+    });
+}
+
+/// Renders the transfer rate immediately left of the elapsed time.
+fn show_speed(ui: &mut egui::Ui, view_model: &ViewModel, theme: &Theme, download: &Download) {
+    column(ui, theme.metrics.columns.speed, |ui| {
+        let speed = format_speed(view_model.speed(download));
+        ui.add(egui::Label::new(RichText::new(speed).color(theme.palette.muted)).truncate());
     });
 }
 

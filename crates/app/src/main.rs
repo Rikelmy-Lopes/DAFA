@@ -4,6 +4,7 @@ mod app;
 mod download_prompt;
 mod folder_picker;
 mod scanners;
+mod speed;
 mod theme;
 mod ui;
 mod viewmodel;

@@ -17,6 +17,34 @@ pub fn format_size(bytes: u64) -> String {
     format!("{value:.2}{}", UNITS[unit])
 }
 
+/// Formats a transfer rate as `X B/s`, `KB/s`, `MB/s` or `GB/s`.
+///
+/// Bytes and kibibytes use no decimals, mebibytes and larger use one. A
+/// non-positive or non-finite rate formats as `0 B/s`.
+pub fn format_speed(bytes_per_second: f64) -> String {
+    if !bytes_per_second.is_finite() || bytes_per_second <= 0.0 {
+        return "0 B/s".to_owned();
+    }
+    let mut value = bytes_per_second;
+    let mut unit = 0;
+    loop {
+        if value >= 1024.0 && unit + 1 < UNITS.len() {
+            value /= 1024.0;
+            unit += 1;
+            continue;
+        }
+        let decimals: usize = if unit < 2 { 0 } else { 1 };
+        let scale = 10f64.powi(decimals as i32);
+        let rounded = (value * scale).round() / scale;
+        if rounded >= 1024.0 && unit + 1 < UNITS.len() {
+            value = rounded / 1024.0;
+            unit += 1;
+            continue;
+        }
+        return format!("{rounded:.decimals$} {}/s", UNITS[unit]);
+    }
+}
+
 /// Formats a download's progress as `percentage% | downloaded/total`.
 ///
 /// The percentage is unknown (`--%`) when the total is zero or not reported.
@@ -123,6 +151,36 @@ mod tests {
     fn formats_elapsed_time_as_minutes_and_seconds() {
         assert_eq!(format_elapsed(Duration::ZERO), "0:00");
         assert_eq!(format_elapsed(Duration::from_secs(65)), "1:05");
+    }
+
+    #[test]
+    fn formats_zero_rate_as_zero_bytes_per_second() {
+        assert_eq!(format_speed(0.0), "0 B/s");
+    }
+
+    #[test]
+    fn formats_bytes_per_second_without_decimals() {
+        assert_eq!(format_speed(512.0), "512 B/s");
+    }
+
+    #[test]
+    fn scales_to_kibibytes_without_decimals() {
+        assert_eq!(format_speed(512.0 * 1024.0), "512 KB/s");
+    }
+
+    #[test]
+    fn scales_to_mebibytes_with_one_decimal() {
+        assert_eq!(format_speed(1.4 * 1024.0 * 1024.0), "1.4 MB/s");
+    }
+
+    #[test]
+    fn scales_to_gibibytes() {
+        assert_eq!(format_speed(1.0 * 1024.0 * 1024.0 * 1024.0), "1.0 GB/s");
+    }
+
+    #[test]
+    fn rounds_up_into_the_next_unit() {
+        assert_eq!(format_speed(1023.6 * 1024.0), "1.0 MB/s");
     }
 
     #[test]

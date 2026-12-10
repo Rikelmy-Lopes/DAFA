@@ -25,7 +25,7 @@ Each screen owns one purpose and does not embed another screen's business rules.
 
 The Downloads tab shows an Add download button in the top right corner, in the empty state and above the queue. The empty state offers no browser shortcut.
 
-Each queue row is one line of aligned columns: file name, progress, elapsed time, state and actions. A waiting download shows the state `Queue` and offers Pause, not Start; pausing it drops it from the queue and leaves it paused. Queue membership exists only while the program runs. Columns fill the window width; long file names and errors truncate instead of wrapping. Double-clicking a completed row opens its file with the operating system's default program.
+Each queue row is one line of aligned columns: file name, progress, speed, elapsed time, state and actions. The speed column shows the transfer rate over the last second and shows `0 B/s` when a download is not running. A waiting download shows the state `Queue` and offers Pause, not Start; pausing it drops it from the queue and leaves it paused. Queue membership exists only while the program runs. Columns fill the window width; long file names and errors truncate instead of wrapping. Double-clicking a completed row opens its file with the operating system's default program.
 
 The button opens a URL dialog with a URL field, an OK button and a Cancel button. Cancel closes the dialog without proceeding.
 
