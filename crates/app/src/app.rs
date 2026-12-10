@@ -349,6 +349,13 @@ fn dialog_viewport(
 }
 
 impl eframe::App for DafaApp {
+    /// Stops active work and persists state before the window closes.
+    fn on_exit(&mut self) {
+        if let Err(error) = self.view_model.shutdown() {
+            eprintln!("DAFA shutdown was incomplete: {error}");
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.view_model.poll();
         self.sync_log_level();

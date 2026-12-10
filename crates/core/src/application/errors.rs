@@ -21,6 +21,9 @@ pub enum ApplicationError {
     /// The previous transfer did not stop within the configured wait limit.
     #[error("previous transfer is still running")]
     PreviousTransferStillRunning,
+    /// The service is shutting down and accepts no new work.
+    #[error("the application is shutting down")]
+    ShuttingDown,
     /// Only a finished download can be opened.
     #[error("download is not completed")]
     DownloadNotCompleted,

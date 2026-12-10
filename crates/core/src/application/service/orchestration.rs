@@ -33,6 +33,9 @@ impl DownloadService {
     ) -> Result<Option<StartedTransfer>, ApplicationError> {
         {
             let state = self.state()?;
+            if self.stopping() {
+                return Err(ApplicationError::ShuttingDown);
+            }
             let download = state
                 .downloads
                 .get(id)
@@ -101,6 +104,9 @@ impl DownloadService {
         loop {
             let next = {
                 let mut state = self.state()?;
+                if self.stopping() {
+                    return Ok(None);
+                }
                 let Some(front) = state.pending.front().cloned() else {
                     return Ok(None);
                 };

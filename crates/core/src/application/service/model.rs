@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, SystemTime};
@@ -71,6 +72,8 @@ pub(super) struct Inner {
     pub(super) transfers: Mutex<Transfers>,
     // Serializes snapshot writes so two downloads cannot replace the file at once.
     pub(super) persistence: Mutex<()>,
+    // Once set, no new transfer starts; shutdown is draining the active ones.
+    pub(super) stopping: AtomicBool,
     pub(super) events: Sender<DomainEvent>,
 }
 
@@ -81,6 +84,13 @@ pub struct DownloadService {
 }
 
 impl DownloadService {
+    /// Returns true once shutdown has stopped new work.
+    pub(super) fn stopping(&self) -> bool {
+        self.inner
+            .stopping
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub(super) fn state(&self) -> Result<MutexGuard<'_, ServiceState>, ApplicationError> {
         self.inner
             .state

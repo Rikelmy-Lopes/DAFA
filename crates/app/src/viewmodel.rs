@@ -612,6 +612,11 @@ impl ViewModel {
         self.draft_config = self.current_config.clone();
     }
 
+    /// Stops transfers and persists state before the process exits.
+    pub fn shutdown(&self) -> Result<(), ApplicationError> {
+        self.service.shutdown()
+    }
+
     /// Polls events, command outcomes and browser messages.
     pub fn poll(&mut self) {
         self.apply_chosen_folder();
@@ -766,6 +771,7 @@ fn error_key(error: &ApplicationError) -> &'static str {
         ApplicationError::Storage(_) => "error.storage",
         ApplicationError::Config(_) => "error.config",
         ApplicationError::LockPoisoned => "error.lock",
+        ApplicationError::ShuttingDown => "error.shutting_down",
         ApplicationError::UnknownLocale(_) => "error.unknown_locale",
     }
 }

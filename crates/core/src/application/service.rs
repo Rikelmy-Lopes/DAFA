@@ -6,6 +6,7 @@ mod lifecycle;
 mod model;
 mod orchestration;
 mod persistence;
+mod shutdown;
 mod theme;
 mod transfer;
 

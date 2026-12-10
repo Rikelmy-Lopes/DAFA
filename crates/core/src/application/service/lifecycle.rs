@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -60,6 +61,7 @@ impl DownloadService {
             controls: Mutex::new(BTreeMap::new()),
             transfers: Mutex::new(BTreeMap::new()),
             persistence: Mutex::new(()),
+            stopping: AtomicBool::new(false),
             events,
         };
         Ok(Self {
@@ -177,6 +179,9 @@ impl DownloadService {
         id: &DownloadId,
         action: PendingAction,
     ) -> Result<(), ApplicationError> {
+        if self.stopping() {
+            return Err(ApplicationError::ShuttingDown);
+        }
         let has_pending = {
             let state = self.state()?;
             !state.pending.is_empty()
