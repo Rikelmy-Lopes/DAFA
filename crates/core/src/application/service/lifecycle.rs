@@ -361,7 +361,9 @@ impl DownloadService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::application::commands::test_support::{fixture, fixture_with, Gate, GateTransport};
+    use crate::application::commands::test_support::{
+        fixture, fixture_with, Fixture, Gate, GateTransport,
+    };
     use crate::domain::errors::DomainError;
     use std::thread;
     use std::time::Duration;
@@ -481,6 +483,95 @@ mod tests {
             observed.expect("download list must stay readable while configuration is locked"),
             "state lock must not wait for the configuration lock"
         );
+    }
+
+    /// Builds a fixture whose single transfer slot can be held at the transport gate.
+    fn single_slot_gate() -> (Fixture, Arc<Gate>) {
+        let gate = Arc::new(Gate::default());
+        let config = Config {
+            max_concurrent_downloads: 1,
+            ..Config::default()
+        };
+        (
+            fixture_with(Arc::new(GateTransport(gate.clone())), config),
+            gate,
+        )
+    }
+
+    #[test]
+    fn pending_entries_keep_request_order_and_stay_queued() {
+        let (test, gate) = single_slot_gate();
+        let first = test
+            .service
+            .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
+            .expect("queued");
+        let second = test
+            .service
+            .queue_download("https://example.test/b.bin", PathBuf::from("b.bin"))
+            .expect("queued");
+        let third = test
+            .service
+            .queue_download("https://example.test/c.bin", PathBuf::from("c.bin"))
+            .expect("queued");
+
+        let service = test.service.clone();
+        let running = first.clone();
+        let worker = thread::spawn(move || service.start(&running));
+        gate.wait_entered(1);
+
+        test.service.start(&second).expect("start second");
+        test.service.start(&third).expect("start third");
+
+        {
+            let state = test.service.state().expect("state");
+            let pending: Vec<_> = state.pending.iter().map(|entry| entry.id.clone()).collect();
+            assert_eq!(pending, vec![second.clone(), third.clone()]);
+            for entry in &state.pending {
+                assert!(
+                    state.queue.contains(&entry.id),
+                    "a pending entry must stay a member of the queue"
+                );
+                let download = state.downloads.get(&entry.id).expect("tracked download");
+                assert_eq!(download.state(), DownloadState::Queued);
+            }
+        }
+
+        gate.release();
+        worker.join().expect("join").expect("start first");
+    }
+
+    #[test]
+    fn pausing_removes_a_download_from_the_pending_list() {
+        let (test, gate) = single_slot_gate();
+        let first = test
+            .service
+            .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
+            .expect("queued");
+        let second = test
+            .service
+            .queue_download("https://example.test/b.bin", PathBuf::from("b.bin"))
+            .expect("queued");
+
+        let service = test.service.clone();
+        let running = first.clone();
+        let worker = thread::spawn(move || service.start(&running));
+        gate.wait_entered(1);
+
+        test.service.start(&second).expect("start second");
+        test.service.pause(&second).expect("pause second");
+
+        {
+            let state = test.service.state().expect("state");
+            assert!(
+                state.pending.is_empty(),
+                "a paused download must leave the waiting list"
+            );
+            let paused = state.downloads.get(&second).expect("tracked download");
+            assert_eq!(paused.state(), DownloadState::Paused);
+        }
+
+        gate.release();
+        worker.join().expect("join").expect("start first");
     }
 
     #[test]

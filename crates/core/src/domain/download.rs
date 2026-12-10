@@ -54,18 +54,6 @@ pub enum DownloadState {
     Cancelled,
 }
 
-impl DownloadState {
-    /// Returns true when no further transfer work is possible.
-    pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Cancelled)
-    }
-
-    /// Returns true when the state can be retried.
-    pub fn is_retryable(self) -> bool {
-        matches!(self, Self::Failed | Self::Paused)
-    }
-}
-
 /// One download owned by the queue.
 #[derive(Debug, Clone)]
 pub struct Download {

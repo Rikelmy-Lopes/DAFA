@@ -54,8 +54,10 @@ pub(super) struct PendingStart {
 pub(super) struct ServiceState {
     pub(super) downloads: BTreeMap<DownloadId, Download>,
     pub(super) queue: Queue,
-    // Downloads the user asked to start or resume while every slot was busy. The
-    // order is the request order, so the queue is strictly first in, first out.
+    // runtime waiting list. `Queue` owns membership and ordering; this list only
+    // records which queued members the user asked to start or resume while every
+    // transfer slot was busy, and which action to apply. It is strictly first in,
+    // first out, and every entry stays a member of `queue` in the `Queued` state.
     pub(super) pending: VecDeque<PendingStart>,
 }
 
