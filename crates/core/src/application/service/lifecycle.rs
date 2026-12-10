@@ -111,9 +111,13 @@ impl DownloadService {
         state.downloads.insert(id.clone(), download);
         state.queue.enqueue(id.clone());
         drop(state);
-        self.persist();
-        self.log_download(LogLevel::Info, &id, "queued", "download queued");
-        self.emit(DomainEvent::DownloadQueued { id: id.clone() });
+        self.commit(
+            &id,
+            LogLevel::Info,
+            "queued",
+            "download queued",
+            DomainEvent::DownloadQueued { id: id.clone() },
+        );
         self.emit(DomainEvent::QueueChanged);
         Ok(id)
     }
@@ -216,9 +220,13 @@ impl DownloadService {
             download.pause()?;
             download.stop_timing(now);
         }
-        self.persist();
-        self.log_download(LogLevel::Info, id, "paused", "download paused");
-        self.emit(DomainEvent::DownloadPaused { id: id.clone() });
+        self.commit(
+            id,
+            LogLevel::Info,
+            "paused",
+            "download paused",
+            DomainEvent::DownloadPaused { id: id.clone() },
+        );
         Ok(())
     }
 
@@ -256,9 +264,13 @@ impl DownloadService {
             (running, control.is_some())
         };
         self.drop_transfer_slot(id)?;
-        self.persist();
-        self.log_download(LogLevel::Info, id, "cancelled", "download cancelled");
-        self.emit(DomainEvent::DownloadCancelled { id: id.clone() });
+        self.commit(
+            id,
+            LogLevel::Info,
+            "cancelled",
+            "download cancelled",
+            DomainEvent::DownloadCancelled { id: id.clone() },
+        );
         if !was_running && !had_control {
             let destination = self.destination(id)?;
             self.inner.ports.storage.discard(&destination)?;
@@ -276,8 +288,7 @@ impl DownloadService {
             .ok_or(ApplicationError::DownloadNotFound)?;
         download.requeue()?;
         drop(state);
-        self.persist();
-        self.emit(DomainEvent::QueueChanged);
+        self.commit_event(DomainEvent::QueueChanged);
         Ok(())
     }
 
@@ -307,12 +318,7 @@ impl DownloadService {
             state.queue.remove(id)?;
             destination
         };
-        self.persist();
-        self.inner.ports.storage.discard(&destination)?;
-        self.controls()?.remove(id);
-        self.drop_transfer_slot(id)?;
-        self.emit(DomainEvent::QueueChanged);
-        Ok(())
+        self.finish_removal(id, &destination)
     }
 }
 

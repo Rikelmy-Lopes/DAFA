@@ -1,6 +1,7 @@
 //! Download use cases: queueing, configuration, lifecycle, metadata and
 //! transfer orchestration.
 
+mod commit;
 mod configuration;
 mod extension;
 mod helpers;

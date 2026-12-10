@@ -32,12 +32,12 @@ impl DownloadAction {
 impl ViewModel {
     /// Returns true when the download confirmation dialog is visible.
     pub fn download_dialog_open(&self) -> bool {
-        self.pending_download.is_some()
+        self.downloads_tab.pending_download.is_some()
     }
 
     /// Returns the active confirmation, if any.
     pub fn confirmation(&self) -> Option<&DownloadAction> {
-        self.confirmation.as_ref()
+        self.downloads_tab.confirmation.as_ref()
     }
 
     /// Opens the confirmation dialog for one captured download URL.
@@ -59,7 +59,7 @@ impl ViewModel {
     /// Requests a download action, asking for confirmation when destructive.
     pub fn request_action(&mut self, action: DownloadAction) {
         if action.confirmation().is_some() {
-            self.confirmation = Some(action);
+            self.downloads_tab.confirmation = Some(action);
         } else {
             self.perform_action(action);
         }
@@ -67,46 +67,46 @@ impl ViewModel {
 
     /// Confirms the pending action.
     pub fn confirm_action(&mut self) {
-        if let Some(action) = self.confirmation.take() {
+        if let Some(action) = self.downloads_tab.confirmation.take() {
             self.perform_action(action);
         }
     }
 
     /// Dismisses the pending confirmation.
     pub fn dismiss_confirmation(&mut self) {
-        self.confirmation = None;
+        self.downloads_tab.confirmation = None;
     }
 
     /// Returns the id of the download whose action menu is open, if any.
     pub fn download_menu_open(&self) -> Option<DownloadId> {
-        self.open_menu.clone()
+        self.downloads_tab.open_menu.clone()
     }
 
     /// Opens the action menu for one download.
     pub fn open_download_menu(&mut self, id: DownloadId) {
-        self.open_menu = Some(id);
+        self.downloads_tab.open_menu = Some(id);
     }
 
     /// Closes the download action menu.
     pub fn close_download_menu(&mut self) {
-        self.open_menu = None;
+        self.downloads_tab.open_menu = None;
     }
 
     /// Returns true once after the dialog opens, to request keyboard focus.
     pub fn take_dialog_focus(&mut self) -> bool {
-        std::mem::take(&mut self.dialog_focus)
+        std::mem::take(&mut self.downloads_tab.dialog_focus)
     }
 
     /// Returns the download waiting for confirmation for in-place editing.
     pub fn pending_download_mut(&mut self) -> Option<&mut DownloadPrompt> {
-        self.pending_download.as_mut()
+        self.downloads_tab.pending_download.as_mut()
     }
 
     /// Adds the confirmed download to the queue and starts it when capacity allows.
     ///
     /// A download started from the scan results also closes the scan dialog.
     pub fn start_pending_download(&mut self) {
-        let Some(prompt) = self.pending_download.take() else {
+        let Some(prompt) = self.downloads_tab.pending_download.take() else {
             return;
         };
         self.set_scan_modal_open(false);
@@ -122,7 +122,7 @@ impl ViewModel {
     ///
     /// A download added from the scan results also closes the scan dialog.
     pub fn add_pending_download(&mut self) {
-        let Some(prompt) = self.pending_download.take() else {
+        let Some(prompt) = self.downloads_tab.pending_download.take() else {
             return;
         };
         self.set_scan_modal_open(false);
@@ -136,24 +136,24 @@ impl ViewModel {
 
     /// Discards the pending download without touching the queue.
     pub fn cancel_pending_download(&mut self) {
-        self.pending_download = None;
+        self.downloads_tab.pending_download = None;
     }
 
     /// Opens the native folder picker for the pending download only.
     pub fn choose_pending_folder(&mut self) {
-        let Some(prompt) = self.pending_download.as_ref() else {
+        let Some(prompt) = self.downloads_tab.pending_download.as_ref() else {
             return;
         };
         let initial = prompt.directory.clone();
-        self.folder_picker.open(&initial);
+        self.downloads_tab.folder_picker.open(&initial);
     }
 
     /// Applies a folder chosen by the native picker to the pending download.
     fn apply_chosen_folder(&mut self) {
-        let Some(directory) = self.folder_picker.take_choice() else {
+        let Some(directory) = self.downloads_tab.folder_picker.take_choice() else {
             return;
         };
-        let Some(prompt) = self.pending_download.as_mut() else {
+        let Some(prompt) = self.downloads_tab.pending_download.as_mut() else {
             return;
         };
         prompt.set_directory(directory);
@@ -180,16 +180,16 @@ impl ViewModel {
     fn open_download_prompt(&mut self, mut prompt: DownloadPrompt) {
         self.resolve_destination(&mut prompt);
         let url = prompt.url.clone();
-        self.pending_download = Some(prompt);
-        self.dialog_focus = true;
+        self.downloads_tab.pending_download = Some(prompt);
+        self.downloads_tab.dialog_focus = true;
         self.request_size_probe(url);
     }
 
     /// Opens a prompt whose source metadata is already known, without probing again.
     pub(crate) fn open_resolved_prompt(&mut self, mut prompt: DownloadPrompt) {
         self.resolve_destination(&mut prompt);
-        self.pending_download = Some(prompt);
-        self.dialog_focus = true;
+        self.downloads_tab.pending_download = Some(prompt);
+        self.downloads_tab.dialog_focus = true;
     }
 
     /// Replaces the prompt destination with a free one when the disk is reachable.
@@ -232,9 +232,11 @@ impl ViewModel {
         }
         if refresh {
             if let Ok(downloads) = self.service.list_downloads() {
-                self.downloads = newest_first(downloads);
+                self.downloads_tab.downloads = newest_first(downloads);
                 let now = self.service.now();
-                self.speeds.update(&self.downloads, now);
+                self.downloads_tab
+                    .speeds
+                    .update(&self.downloads_tab.downloads, now);
             }
         }
     }

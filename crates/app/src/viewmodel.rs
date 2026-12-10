@@ -93,6 +93,35 @@ struct CommandOutcome {
     config: Option<Config>,
 }
 
+/// Mutable state for the downloads tab.
+struct DownloadsTab {
+    downloads: Vec<Download>,
+    speeds: SpeedTracker,
+    pending_download: Option<DownloadPrompt>,
+    confirmation: Option<DownloadAction>,
+    open_menu: Option<DownloadId>,
+    dialog_focus: bool,
+    folder_picker: FolderPicker,
+}
+
+/// Mutable state for the browser tab.
+struct BrowserTab {
+    scan_results: Vec<FileLink>,
+    scan_filter: ScanFilter,
+    scan_filter_open: bool,
+    scan_modal_open: bool,
+    browser_input: String,
+    current_url: String,
+    browser_commands: Vec<BrowserCommand>,
+    webview_failed: bool,
+    webview_loading: bool,
+    manual_dialog_open: bool,
+    manual_url: String,
+    manual_lookup_pending: bool,
+    manual_dialog_focus: bool,
+    manual_request: u64,
+}
+
 /// All mutable interface state.
 pub struct ViewModel {
     screen: Screen,
@@ -100,7 +129,8 @@ pub struct ViewModel {
     dispatcher: Arc<CommandDispatcher>,
     catalog: Arc<dyn TranslationProvider>,
     locale: String,
-    downloads: Vec<Download>,
+    downloads_tab: DownloadsTab,
+    browser_tab: BrowserTab,
     current_config: Config,
     draft_config: Config,
     downloads_dir: PathBuf,
@@ -109,27 +139,7 @@ pub struct ViewModel {
     outcome_sender: Sender<CommandOutcome>,
     scan_sender: Sender<BrowserMessage>,
     scan_receiver: Receiver<BrowserMessage>,
-    scan_results: Vec<FileLink>,
-    scan_filter: ScanFilter,
-    scan_filter_open: bool,
-    scan_modal_open: bool,
-    browser_input: String,
-    current_url: String,
-    browser_commands: Vec<BrowserCommand>,
-    pending_download: Option<DownloadPrompt>,
-    manual_dialog_open: bool,
-    manual_url: String,
-    manual_lookup_pending: bool,
-    manual_dialog_focus: bool,
-    manual_request: u64,
-    folder_picker: FolderPicker,
-    dialog_focus: bool,
-    confirmation: Option<DownloadAction>,
     toast: Option<Toast>,
-    webview_failed: bool,
-    webview_loading: bool,
-    open_menu: Option<DownloadId>,
-    speeds: SpeedTracker,
     context: egui::Context,
 }
 
@@ -148,13 +158,39 @@ impl ViewModel {
         let (scan_sender, scan_receiver) = mpsc::channel();
         let initial = downloads::newest_first(service.list_downloads().unwrap_or_default());
         let speeds = SpeedTracker::new(&initial, service.now());
+        let downloads_tab = DownloadsTab {
+            downloads: initial,
+            speeds,
+            pending_download: None,
+            confirmation: None,
+            open_menu: None,
+            dialog_focus: false,
+            folder_picker: FolderPicker::new(),
+        };
+        let browser_tab = BrowserTab {
+            scan_results: Vec::new(),
+            scan_filter: ScanFilter::defaults(),
+            scan_filter_open: false,
+            scan_modal_open: false,
+            browser_input: String::new(),
+            current_url: String::new(),
+            browser_commands: Vec::new(),
+            webview_failed: false,
+            webview_loading: false,
+            manual_dialog_open: false,
+            manual_url: String::new(),
+            manual_lookup_pending: false,
+            manual_dialog_focus: false,
+            manual_request: 0,
+        };
         Self {
             screen: Screen::Downloads,
             service,
             dispatcher,
             catalog,
             locale: config.locale.clone(),
-            downloads: initial,
+            downloads_tab,
+            browser_tab,
             current_config: config.clone(),
             draft_config: config,
             downloads_dir,
@@ -163,27 +199,7 @@ impl ViewModel {
             outcome_sender,
             scan_sender,
             scan_receiver,
-            scan_results: Vec::new(),
-            scan_filter: ScanFilter::defaults(),
-            scan_filter_open: false,
-            scan_modal_open: false,
-            browser_input: String::new(),
-            current_url: String::new(),
-            browser_commands: Vec::new(),
-            pending_download: None,
-            manual_dialog_open: false,
-            manual_url: String::new(),
-            manual_lookup_pending: false,
-            manual_dialog_focus: false,
-            manual_request: 0,
-            folder_picker: FolderPicker::new(),
-            dialog_focus: false,
-            confirmation: None,
             toast: None,
-            webview_failed: false,
-            webview_loading: false,
-            open_menu: None,
-            speeds,
             context,
         }
     }
@@ -205,12 +221,12 @@ impl ViewModel {
 
     /// Returns the current downloads snapshot.
     pub fn downloads(&self) -> &[Download] {
-        &self.downloads
+        &self.downloads_tab.downloads
     }
 
     /// Returns the measured transfer rate for one download.
     pub fn speed(&self, download: &Download) -> f64 {
-        self.speeds.rate(download.id())
+        self.downloads_tab.speeds.rate(download.id())
     }
 
     /// Returns the current time from the service clock.

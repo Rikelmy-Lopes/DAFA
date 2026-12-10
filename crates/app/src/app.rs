@@ -12,10 +12,14 @@ use eframe::egui::{self, RichText};
 
 use crate::theme::{self, Theme};
 use crate::ui;
-use crate::ui::download_dialog::{show, DialogAction, DialogLabels};
-use crate::ui::manual_url_dialog::{self, ManualUrlAction, ManualUrlLabels};
-use crate::viewmodel::{BrowserCommand, Screen, ToastKind, ViewModel};
+use crate::ui::download_dialog::DialogLabels;
+use crate::ui::manual_url_dialog::ManualUrlLabels;
+use crate::viewmodel::{Screen, ToastKind, ViewModel};
 use crate::webview::BrowserWebView;
+
+mod browser;
+mod dialogs;
+mod viewport;
 
 /// Root application state owned by the UI thread.
 pub struct DafaApp {
@@ -106,84 +110,15 @@ impl DafaApp {
         frame: &mut eframe::Frame,
         browser_rect: Option<egui::Rect>,
     ) {
-        let enabled = self.view_model.current_config().webview_enabled;
-
-        let visible = enabled
-            && self.view_model.screen() == Screen::Browser
-            && browser_rect.is_some()
-            && !self.view_model.webview_failed();
-
-        if !visible {
-            let commands = self.view_model.take_browser_commands();
-            self.apply_browser_commands(commands);
-            if let Some(webview) = &self.webview {
-                if webview.hide().unwrap_or(false) {
-                    context.request_repaint();
-                }
-            }
-            if !enabled {
-                self.webview = None;
-            }
-            return;
-        }
-
-        let Some(rect) = browser_rect else {
-            return;
-        };
-        let scale = context.pixels_per_point();
-        if self.webview.is_none() {
-            let initial = if self.view_model.current_url().is_empty() {
-                "https://www.google.com"
-            } else {
-                self.view_model.current_url()
-            };
-            match BrowserWebView::create(
-                frame,
-                rect,
-                scale,
-                initial,
-                self.view_model.browser_sender(),
-            ) {
-                Ok(webview) => self.webview = Some(webview),
-                Err(_) => {
-                    self.view_model.report_webview_failure();
-                    return;
-                }
-            }
-        }
-
-        let commands = self.view_model.take_browser_commands();
-        self.apply_browser_commands(commands);
-        if let Some(webview) = &self.webview {
-            if webview.show(rect, scale).unwrap_or(false) {
-                context.request_repaint();
-            }
-        }
+        browser::sync_webview(
+            &mut self.view_model,
+            &mut self.webview,
+            context,
+            frame,
+            browser_rect,
+        );
     }
 
-    fn apply_browser_commands(&mut self, commands: Vec<BrowserCommand>) {
-        let Some(webview) = &self.webview else {
-            return;
-        };
-        for command in commands {
-            let result = match command {
-                BrowserCommand::Navigate(url) => webview.navigate(&url),
-                BrowserCommand::Back => webview.back(),
-                BrowserCommand::Forward => webview.forward(),
-                BrowserCommand::Reload => webview.reload(),
-                BrowserCommand::Rescan(types) => webview.rescan(&types),
-                BrowserCommand::FocusParent => {
-                    webview.focus_parent();
-                    Ok(())
-                }
-            };
-            if result.is_err() {
-                self.view_model.report_navigation_failure();
-            }
-        }
-    }
-
-    /// Renders dialogs in their own native windows, above the child webview.
     fn show_overlays(
         &mut self,
         context: &egui::Context,
@@ -191,160 +126,7 @@ impl DafaApp {
         labels: &DialogLabels,
         manual_labels: &ManualUrlLabels,
     ) {
-        if self.view_model.manual_dialog_open() {
-            self.show_manual_dialog(context, theme, manual_labels);
-        }
-        if self.view_model.screen() == Screen::Browser && self.view_model.scan_modal_open() {
-            self.show_scan_dialog(context, theme, labels);
-            return;
-        }
-        if self.view_model.download_dialog_open() {
-            show_download_dialog(context, &mut self.view_model, theme, labels);
-        }
-    }
-
-    fn show_manual_dialog(
-        &mut self,
-        context: &egui::Context,
-        theme: &Theme,
-        labels: &ManualUrlLabels,
-    ) {
-        let focus = self.view_model.take_manual_dialog_focus();
-        let pending = self.view_model.manual_lookup_pending();
-        let mut action = ManualUrlAction::None;
-        let mut close_requested = false;
-        context.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("manual-url-dialog"),
-            dialog_viewport(context, &labels.title, theme.metrics.dialogs.manual_url)
-                .with_resizable(false),
-            |ui, _class| {
-                close_requested = ui.input(|input| input.viewport().close_requested());
-                egui::Frame::central_panel(ui.style()).show(ui, |ui| {
-                    action = manual_url_dialog::show(
-                        ui,
-                        self.view_model.manual_url_mut(),
-                        pending,
-                        labels,
-                        theme,
-                        focus,
-                    );
-                });
-            },
-        );
-
-        let action = if close_requested {
-            ManualUrlAction::Cancel
-        } else {
-            action
-        };
-        match action {
-            ManualUrlAction::Ok => self.view_model.submit_manual_url(),
-            ManualUrlAction::Cancel => self.view_model.cancel_manual_dialog(),
-            ManualUrlAction::None => {}
-        }
-    }
-
-    fn show_scan_dialog(&mut self, context: &egui::Context, theme: &Theme, labels: &DialogLabels) {
-        let title = self.view_model.t("browser.scan_modal.title");
-        let mut close_requested = false;
-        context.show_viewport_immediate(
-            egui::ViewportId::from_hash_of("scan-dialog"),
-            dialog_viewport(context, &title, theme.metrics.dialogs.scan).with_resizable(true),
-            |ui, _class| {
-                close_requested = ui.input(|input| input.viewport().close_requested());
-                egui::Frame::central_panel(ui.style()).show(ui, |ui| {
-                    ui::browser::show_scan_modal(ui, &mut self.view_model, theme);
-                    // The download dialog is a child of this native window so it
-                    // stays above the scan dialog while the scan list stays open.
-                    if self.view_model.download_dialog_open() {
-                        show_download_dialog(ui.ctx(), &mut self.view_model, theme, labels);
-                    }
-                });
-            },
-        );
-
-        if close_requested {
-            self.view_model.set_scan_modal_open(false);
-        }
-    }
-}
-
-fn show_download_dialog(
-    context: &egui::Context,
-    view_model: &mut ViewModel,
-    theme: &Theme,
-    labels: &DialogLabels,
-) {
-    let focus = view_model.take_dialog_focus();
-    let Some(prompt) = view_model.pending_download_mut() else {
-        return;
-    };
-    let mut action = DialogAction::None;
-    let mut close_requested = false;
-    context.show_viewport_immediate(
-        egui::ViewportId::from_hash_of("download-dialog"),
-        dialog_viewport(context, &labels.title, theme.metrics.dialogs.download)
-            .with_resizable(false),
-        |ui, _class| {
-            close_requested = ui.input(|input| input.viewport().close_requested());
-            egui::Frame::central_panel(ui.style()).show(ui, |ui| {
-                action = show(ui, prompt, labels, theme, focus);
-            });
-        },
-    );
-
-    let action = if close_requested {
-        DialogAction::Cancel
-    } else {
-        action
-    };
-    match action {
-        DialogAction::Start => view_model.start_pending_download(),
-        DialogAction::Add => view_model.add_pending_download(),
-        DialogAction::PickFolder => {
-            // Drop out of always-on-top before the picker appears, not only on
-            // the next frame.
-            context.send_viewport_cmd_to(
-                egui::ViewportId::from_hash_of("download-dialog"),
-                egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal),
-            );
-            view_model.choose_pending_folder();
-        }
-        DialogAction::Cancel => view_model.cancel_pending_download(),
-        DialogAction::None => {}
-    }
-}
-
-/// Builds a dialog window centred on the main window and above the webview.
-///
-/// A native child webview always paints above the egui surface, so a dialog
-/// drawn in the main window would be covered by it. A separate native window
-/// is composed above the child and needs no webview hiding.
-///
-/// The dialog uses `WindowLevel::Normal` so it stays above the main window
-/// but never above other applications (Chrome, Explorer, etc.).
-/// The position is anchored to the main window, never the scan dialog, so
-/// moving the scan dialog leaves the download dialog in place.
-fn dialog_viewport(
-    context: &egui::Context,
-    title: &str,
-    size: egui::Vec2,
-) -> egui::ViewportBuilder {
-    let builder = egui::ViewportBuilder::default()
-        .with_title(title.to_owned())
-        .with_inner_size(size)
-        .with_window_level(egui::WindowLevel::Normal);
-    let anchor = context.input(|input| {
-        input
-            .raw
-            .viewports
-            .get(&egui::ViewportId::ROOT)
-            .and_then(|viewport| viewport.outer_rect)
-            .or_else(|| input.viewport().outer_rect)
-    });
-    match anchor {
-        Some(parent) => builder.with_position(parent.center() - size * 0.5),
-        None => builder,
+        dialogs::show_overlays(&mut self.view_model, context, theme, labels, manual_labels);
     }
 }
 
