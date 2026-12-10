@@ -29,9 +29,9 @@ pub use application::naming::{
     compose_file_name, destination_in, sanitize_extension, sanitize_file_name, split_file_name,
 };
 pub use application::ports::{
-    Clock, ConfigRepository, DownloadStorage, DownloadTransport, FileOpener, IdGenerator, Logger,
-    OpenError, SourceMetadata, StorageError, TransferOutcome, TransferRequest, TranslationProvider,
-    TransportError,
+    Clock, ConfigRepository, DownloadRepository, DownloadRepositoryError, DownloadStorage,
+    DownloadTransport, FileOpener, IdGenerator, Logger, OpenError, SourceMetadata, StorageError,
+    TransferOutcome, TransferRequest, TranslationProvider, TransportError,
 };
 pub use application::scan::{
     download_type, is_download_url, is_image_url, normalize_url, propose_files, shorten_url,
@@ -39,10 +39,11 @@ pub use application::scan::{
 };
 pub use application::service::{prefers_dark, DownloadService, ServicePorts};
 pub use application::settings::SettingsService;
-pub use domain::download::{Download, DownloadId, DownloadState};
+pub use domain::download::{Download, DownloadId, DownloadSnapshot, DownloadState};
 pub use domain::errors::DomainError;
 pub use infrastructure::catalog::{Catalog, CatalogError};
 pub use infrastructure::config_repository::JsonConfigRepository;
+pub use infrastructure::download_repository::JsonDownloadRepository;
 pub use infrastructure::logger::{init_logging, LogError, LogGuard, TracingLogger};
 pub use infrastructure::paths::{AppPaths, PathsError};
 pub use infrastructure::storage::FsStorage;

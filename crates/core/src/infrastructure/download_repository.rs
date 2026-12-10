@@ -1,0 +1,246 @@
+//! File-backed download list, stored apart from the configuration.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use crate::application::ports::{DownloadRepository, DownloadRepositoryError};
+use crate::domain::download::{DownloadId, DownloadSnapshot, DownloadState};
+
+const DOWNLOADS_FILE_NAME: &str = "downloads.json";
+const TEMP_SUFFIX: &str = ".tmp";
+const FILE_VERSION: u32 = 1;
+
+/// Reads and writes `downloads.json` atomically.
+pub struct JsonDownloadRepository {
+    directory: PathBuf,
+}
+
+impl JsonDownloadRepository {
+    /// Creates a repository rooted at the application state directory.
+    pub fn new(directory: PathBuf) -> Self {
+        Self { directory }
+    }
+
+    /// Returns the download file path.
+    pub fn file_path(&self) -> PathBuf {
+        self.directory.join(DOWNLOADS_FILE_NAME)
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct DownloadsFile {
+    version: u32,
+    downloads: Vec<DownloadRecord>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct DownloadRecord {
+    id: String,
+    url: String,
+    destination: PathBuf,
+    state: String,
+    downloaded: u64,
+    #[serde(default)]
+    total: Option<u64>,
+    #[serde(default)]
+    last_error: Option<String>,
+    #[serde(default)]
+    elapsed_millis: u64,
+}
+
+impl DownloadRecord {
+    fn from_snapshot(snapshot: &DownloadSnapshot) -> Self {
+        Self {
+            id: snapshot.id.as_str().to_owned(),
+            url: snapshot.url.clone(),
+            destination: snapshot.destination.clone(),
+            state: state_name(snapshot.state).to_owned(),
+            downloaded: snapshot.downloaded,
+            total: snapshot.total,
+            last_error: snapshot.last_error.clone(),
+            elapsed_millis: u64::try_from(snapshot.elapsed.as_millis()).unwrap_or(u64::MAX),
+        }
+    }
+
+    fn into_snapshot(self) -> Result<DownloadSnapshot, DownloadRepositoryError> {
+        let id = DownloadId::new(self.id.clone())
+            .map_err(|error| DownloadRepositoryError::Malformed(format!("{error}: {}", self.id)))?;
+        let state = parse_state(&self.state).ok_or_else(|| {
+            DownloadRepositoryError::Malformed(format!("unknown state: {}", self.state))
+        })?;
+        Ok(DownloadSnapshot {
+            id,
+            url: self.url,
+            destination: self.destination,
+            state,
+            downloaded: self.downloaded,
+            total: self.total,
+            last_error: self.last_error,
+            elapsed: Duration::from_millis(self.elapsed_millis),
+        })
+    }
+}
+
+fn state_name(state: DownloadState) -> &'static str {
+    match state {
+        DownloadState::Queued => "queued",
+        DownloadState::Running => "running",
+        DownloadState::Paused => "paused",
+        DownloadState::Completed => "completed",
+        DownloadState::Failed => "failed",
+        DownloadState::Cancelled => "cancelled",
+    }
+}
+
+fn parse_state(value: &str) -> Option<DownloadState> {
+    match value {
+        "queued" => Some(DownloadState::Queued),
+        "running" => Some(DownloadState::Running),
+        "paused" => Some(DownloadState::Paused),
+        "completed" => Some(DownloadState::Completed),
+        "failed" => Some(DownloadState::Failed),
+        "cancelled" => Some(DownloadState::Cancelled),
+        _ => None,
+    }
+}
+
+impl DownloadRepository for JsonDownloadRepository {
+    fn load(&self) -> Result<Vec<DownloadSnapshot>, DownloadRepositoryError> {
+        let path = self.file_path();
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(DownloadRepositoryError::Read(error.to_string())),
+        };
+        let file: DownloadsFile = serde_json::from_str(&text)
+            .map_err(|error| DownloadRepositoryError::Malformed(error.to_string()))?;
+        if file.version != FILE_VERSION {
+            return Err(DownloadRepositoryError::Malformed(format!(
+                "unsupported version: {}",
+                file.version
+            )));
+        }
+        file.downloads
+            .into_iter()
+            .map(DownloadRecord::into_snapshot)
+            .collect()
+    }
+
+    fn save(&self, downloads: &[DownloadSnapshot]) -> Result<(), DownloadRepositoryError> {
+        fs::create_dir_all(&self.directory)
+            .map_err(|error| DownloadRepositoryError::Write(error.to_string()))?;
+        let file = DownloadsFile {
+            version: FILE_VERSION,
+            downloads: downloads
+                .iter()
+                .map(DownloadRecord::from_snapshot)
+                .collect(),
+        };
+        let text = serde_json::to_string_pretty(&file)
+            .map_err(|error| DownloadRepositoryError::Write(error.to_string()))?;
+        let temporary = temporary_path(&self.file_path());
+        write_synced(&temporary, text.as_bytes())?;
+        fs::rename(&temporary, self.file_path())
+            .map_err(|error| DownloadRepositoryError::Write(error.to_string()))?;
+        Ok(())
+    }
+}
+
+fn temporary_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(TEMP_SUFFIX);
+    PathBuf::from(name)
+}
+
+fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), DownloadRepositoryError> {
+    let mut file = fs::File::create(path)
+        .map_err(|error| DownloadRepositoryError::Write(error.to_string()))?;
+    file.write_all(bytes)
+        .map_err(|error| DownloadRepositoryError::Write(error.to_string()))?;
+    file.sync_all()
+        .map_err(|error| DownloadRepositoryError::Write(error.to_string()))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repository() -> (tempfile::TempDir, JsonDownloadRepository) {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let repository = JsonDownloadRepository::new(directory.path().to_path_buf());
+        (directory, repository)
+    }
+
+    fn snapshot() -> DownloadSnapshot {
+        DownloadSnapshot {
+            id: DownloadId::new("dl-1").expect("valid id"),
+            url: "https://example.test/a.bin".to_owned(),
+            destination: PathBuf::from("a.bin"),
+            state: DownloadState::Paused,
+            downloaded: 4,
+            total: Some(10),
+            last_error: None,
+            elapsed: Duration::from_millis(1_500),
+        }
+    }
+
+    #[test]
+    fn missing_file_loads_an_empty_list() {
+        let (_directory, repository) = repository();
+
+        assert!(repository.load().expect("load").is_empty());
+    }
+
+    #[test]
+    fn saved_downloads_round_trip() {
+        let (_directory, repository) = repository();
+        let expected = vec![snapshot()];
+
+        repository.save(&expected).expect("save");
+        let loaded = repository.load().expect("load");
+
+        assert_eq!(loaded, expected);
+    }
+
+    #[test]
+    fn malformed_file_is_reported() {
+        let (_directory, repository) = repository();
+        fs::write(repository.file_path(), "not json").expect("write");
+
+        assert!(matches!(
+            repository.load(),
+            Err(DownloadRepositoryError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn unsupported_version_is_reported() {
+        let (_directory, repository) = repository();
+        fs::write(repository.file_path(), r#"{"version":99,"downloads":[]}"#).expect("write");
+
+        assert!(matches!(
+            repository.load(),
+            Err(DownloadRepositoryError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn unknown_state_is_reported() {
+        let (_directory, repository) = repository();
+        fs::write(
+            repository.file_path(),
+            r#"{"version":1,"downloads":[{"id":"dl-1","url":"https://example.test/a.bin","destination":"a.bin","state":"sleeping","downloaded":0}]}"#,
+        )
+        .expect("write");
+
+        assert!(matches!(
+            repository.load(),
+            Err(DownloadRepositoryError::Malformed(_))
+        ));
+    }
+}

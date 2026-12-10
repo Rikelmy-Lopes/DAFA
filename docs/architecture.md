@@ -103,6 +103,7 @@ Domain events include `DownloadQueued`, `DownloadStarted`, `DownloadProgress`, `
 | `DownloadTransport` | HTTP transport adapter | Range requests, segment transfers, resume, cancellation and progress |
 | `DownloadStorage` | Filesystem adapter | Temporary files, byte writes, resume offsets, atomic publication and deletion |
 | `ConfigRepository` | JSON config adapter | Load, validate, migrate and atomically save configuration |
+| `DownloadRepository` | JSON download adapter | Load and atomically save the download list, kept apart from the configuration |
 | `Logger` | Logging adapter | Structured logs, rotation and redaction |
 | `TranslationProvider` | Catalog adapter | Key lookup with English fallback |
 | `Clock` | System clock adapter | Timestamps for events and logs |
@@ -121,6 +122,7 @@ A new transport or storage backend implements the existing port. Change the doma
 |------|---------|-------|
 | Config | `%LOCALAPPDATA%\DAFA\config.json` | `$XDG_CONFIG_HOME/dafa/config.json` (default `~/.config/dafa/config.json`) |
 | Logs | `%LOCALAPPDATA%\DAFA\logs\` | `$XDG_STATE_HOME/dafa/logs/` (default `~/.local/state/dafa/logs/`) |
+| Download list | `%LOCALAPPDATA%\DAFA\downloads.json` | `$XDG_STATE_HOME/dafa/downloads.json` (default `~/.local/state/dafa/downloads.json`) |
 | Downloads | `%USERPROFILE%\Downloads` | `~/Downloads` |
 
 Initial config schema:
@@ -137,6 +139,12 @@ Initial config schema:
 The config adapter owns defaults, validation and migration. A missing file is created with defaults. A malformed file falls back to defaults, logs a warning and informs the user. An invalid known field falls back to that field's default; unknown fields are ignored. Unsupported versions are logged and fall back to defaults. Saves are atomic: write a temporary file in the same directory, flush it, then rename it into place. The initial log level is read from configuration before the logger starts; later changes update the running logger.
 
 The transport may reduce `segment_count` when the server does not support ranges. Effective concurrency is the smaller of the configured download limit and available segment workers.
+
+## Download list persistence
+
+The download list lives in its own `downloads.json`, never in the configuration file. The service saves the list after every lifecycle change: queue, start, pause, resume, failure, completion, cancellation and removal. Saves are atomic, following the same temporary-file-and-rename rule as configuration.
+
+On startup the list is restored in queue order. A download saved while running is restored as paused, because no transfer survives the process; the user resumes it explicitly. Stored progress is refreshed from the `.part` file left on disk, so a resume continues from the real byte offset. A malformed or unsupported file is logged as a warning and the application starts with an empty list.
 
 ## Logging
 

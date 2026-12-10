@@ -50,21 +50,23 @@ pub(crate) mod test_support {
     use crate::application::config::Config;
     use crate::application::events::DomainEvent;
     use crate::application::ports::{
-        Clock, ConfigRepository, DownloadStorage, DownloadTransport, FileOpener, IdGenerator,
-        Logger, OpenError, PartialWriter, StorageError, TransferOutcome, TransferRequest,
-        TransportError,
+        Clock, ConfigRepository, DownloadRepository, DownloadRepositoryError, DownloadStorage,
+        DownloadTransport, FileOpener, IdGenerator, Logger, OpenError, PartialWriter, StorageError,
+        TransferOutcome, TransferRequest, TransportError,
     };
     use crate::application::service::{DownloadService, ServicePorts};
     use crate::application::settings::SettingsService;
-    use crate::domain::download::DownloadId;
+    use crate::domain::download::{DownloadId, DownloadSnapshot};
 
     pub(crate) struct Fixture {
         pub(crate) service: Arc<DownloadService>,
         pub(crate) settings: Arc<SettingsService>,
         pub(crate) receiver: Mutex<Receiver<DomainEvent>>,
         pub(crate) storage: Arc<MemoryStorage>,
+        pub(crate) repository: Arc<MemoryDownloadRepository>,
         pub(crate) opener: Arc<RecordingOpener>,
         pub(crate) config: Config,
+        pub(crate) transport: Arc<dyn DownloadTransport>,
     }
 
     pub(crate) fn fixture() -> Fixture {
@@ -82,14 +84,16 @@ pub(crate) mod test_support {
     ) -> Fixture {
         let (sender, receiver) = mpsc::channel();
         let storage = Arc::new(MemoryStorage::default());
+        let repository = Arc::new(MemoryDownloadRepository::default());
         let service = Arc::new(
             DownloadService::new(
                 ServicePorts {
-                    transport,
+                    transport: transport.clone(),
                     storage: storage.clone(),
                     clock: Arc::new(FixedClock),
                     ids: Arc::new(SequentialIds::default()),
                     logger: Arc::new(NoopLogger),
+                    downloads: repository.clone(),
                     transfer_wait_timeout,
                 },
                 config.clone(),
@@ -106,8 +110,10 @@ pub(crate) mod test_support {
             settings,
             receiver: Mutex::new(receiver),
             storage,
+            repository,
             opener: Arc::new(RecordingOpener::default()),
             config,
+            transport,
         }
     }
 
@@ -270,6 +276,22 @@ pub(crate) mod test_support {
     }
 
     #[derive(Default)]
+    pub(crate) struct MemoryDownloadRepository {
+        records: Mutex<Vec<DownloadSnapshot>>,
+    }
+
+    impl DownloadRepository for MemoryDownloadRepository {
+        fn load(&self) -> Result<Vec<DownloadSnapshot>, DownloadRepositoryError> {
+            Ok(self.records.lock().expect("lock").clone())
+        }
+
+        fn save(&self, downloads: &[DownloadSnapshot]) -> Result<(), DownloadRepositoryError> {
+            *self.records.lock().expect("lock") = downloads.to_vec();
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
     pub(crate) struct MemoryStorage {
         pub(crate) discarded: Mutex<Vec<PathBuf>>,
         pub(crate) renamed: Mutex<Vec<(PathBuf, PathBuf)>>,
@@ -400,6 +422,27 @@ pub(crate) mod test_support {
                 settings: self.settings.clone(),
                 opener: self.opener.clone(),
             }
+        }
+
+        /// Builds a second service over the same persisted state, simulating a restart.
+        pub(crate) fn restarted_service(&self) -> Arc<DownloadService> {
+            let (sender, _receiver) = mpsc::channel();
+            Arc::new(
+                DownloadService::new(
+                    ServicePorts {
+                        transport: self.transport.clone(),
+                        storage: self.storage.clone(),
+                        clock: Arc::new(FixedClock),
+                        ids: Arc::new(SequentialIds::default()),
+                        logger: Arc::new(NoopLogger),
+                        downloads: self.repository.clone(),
+                        transfer_wait_timeout: Duration::from_secs(5),
+                    },
+                    self.config.clone(),
+                    sender,
+                )
+                .expect("service"),
+            )
         }
 
         pub(crate) fn drain(&self) -> Vec<DomainEvent> {

@@ -13,10 +13,11 @@ use crate::application::config::{Config, ThemePreference};
 use crate::application::errors::ApplicationError;
 use crate::application::events::DomainEvent;
 use crate::application::ports::{
-    Clock, DownloadStorage, DownloadTransport, IdGenerator, Logger, SourceMetadata, TransferRequest,
+    Clock, DownloadRepository, DownloadStorage, DownloadTransport, IdGenerator, Logger,
+    SourceMetadata, TransferRequest,
 };
 use crate::application::scan::downloads::type_for_extension;
-use crate::domain::download::{Download, DownloadId, DownloadState};
+use crate::domain::download::{Download, DownloadId, DownloadSnapshot, DownloadState};
 use crate::domain::queue::Queue;
 
 /// Ports injected into the download service.
@@ -31,6 +32,8 @@ pub struct ServicePorts {
     pub ids: Arc<dyn IdGenerator>,
     /// Structured logger.
     pub logger: Arc<dyn Logger>,
+    /// Persisted download list.
+    pub downloads: Arc<dyn DownloadRepository>,
     /// Longest a start or resume waits for the previous transfer to exit.
     pub transfer_wait_timeout: Duration,
 }
@@ -155,7 +158,45 @@ struct Inner {
     // One transfer may keep writing to the partial file after it is cancelled.
     // The next transfer waits on this slot until the previous one returns.
     transfers: Mutex<Transfers>,
+    // Serializes snapshot writes so two downloads cannot replace the file at once.
+    persistence: Mutex<()>,
     events: Sender<DomainEvent>,
+}
+
+/// Refreshes the saved progress from the partial file left by a previous run.
+fn recover_progress(
+    storage: &dyn DownloadStorage,
+    mut snapshot: DownloadSnapshot,
+) -> DownloadSnapshot {
+    if !matches!(
+        snapshot.state,
+        DownloadState::Running | DownloadState::Paused
+    ) {
+        return snapshot;
+    }
+    if let Ok(present) = storage.existing_len(&snapshot.destination) {
+        snapshot.downloaded = snapshot.downloaded.max(present);
+        if let Some(total) = snapshot.total {
+            snapshot.downloaded = snapshot.downloaded.min(total);
+        }
+    }
+    snapshot
+}
+
+/// Returns downloads in queue order, followed by any that left the queue.
+fn ordered_downloads(state: &ServiceState) -> Vec<&Download> {
+    let mut result = Vec::with_capacity(state.downloads.len());
+    for id in state.queue.order() {
+        if let Some(download) = state.downloads.get(id) {
+            result.push(download);
+        }
+    }
+    for (id, download) in &state.downloads {
+        if !state.queue.contains(id) {
+            result.push(download);
+        }
+    }
+    result
 }
 
 fn ensure_capacity(state: &ServiceState, id: &DownloadId) -> Result<(), ApplicationError> {
@@ -188,15 +229,36 @@ impl DownloadService {
     ) -> Result<Self, ApplicationError> {
         config.validate()?;
         let queue = Queue::new(config.max_concurrent_downloads)?;
+        let mut state = ServiceState {
+            downloads: BTreeMap::new(),
+            queue,
+        };
+        match ports.downloads.load() {
+            Ok(records) => {
+                for record in records {
+                    let record = recover_progress(ports.storage.as_ref(), record);
+                    match Download::restore(record) {
+                        Ok(download) => {
+                            state.queue.enqueue(download.id().clone());
+                            state.downloads.insert(download.id().clone(), download);
+                        }
+                        Err(error) => ports
+                            .logger
+                            .warn(&format!("could not restore a download: {error}")),
+                    }
+                }
+            }
+            Err(error) => ports
+                .logger
+                .warn(&format!("could not load the download list: {error}")),
+        }
         let inner = Inner {
             ports,
             config: RwLock::new(config),
-            state: Mutex::new(ServiceState {
-                downloads: BTreeMap::new(),
-                queue,
-            }),
+            state: Mutex::new(state),
             controls: Mutex::new(BTreeMap::new()),
             transfers: Mutex::new(BTreeMap::new()),
+            persistence: Mutex::new(()),
             events,
         };
         Ok(Self {
@@ -207,18 +269,7 @@ impl DownloadService {
     /// Returns a snapshot of every download in queue order.
     pub fn list_downloads(&self) -> Result<Vec<Download>, ApplicationError> {
         let state = self.state()?;
-        let mut result = Vec::with_capacity(state.downloads.len());
-        for id in state.queue.order() {
-            if let Some(download) = state.downloads.get(id) {
-                result.push(download.clone());
-            }
-        }
-        for (id, download) in &state.downloads {
-            if !state.queue.contains(id) {
-                result.push(download.clone());
-            }
-        }
-        Ok(result)
+        Ok(ordered_downloads(&state).into_iter().cloned().collect())
     }
 
     /// Returns the current configuration snapshot.
@@ -281,6 +332,7 @@ impl DownloadService {
         state.downloads.insert(id.clone(), download);
         state.queue.enqueue(id.clone());
         drop(state);
+        self.persist();
         self.inner.ports.logger.info("download queued");
         self.emit(DomainEvent::DownloadQueued { id: id.clone() });
         self.emit(DomainEvent::QueueChanged);
@@ -330,6 +382,7 @@ impl DownloadService {
             self.controls()?.insert(id.clone(), control.clone());
             slot.begin();
         }
+        self.persist();
         self.emit(DomainEvent::DownloadStarted { id: id.clone() });
         self.run_transfer(id, control, slot)
     }
@@ -357,6 +410,7 @@ impl DownloadService {
             download.pause()?;
             download.stop_timing(now);
         }
+        self.persist();
         self.emit(DomainEvent::DownloadPaused { id: id.clone() });
         Ok(())
     }
@@ -398,6 +452,7 @@ impl DownloadService {
             self.controls()?.insert(id.clone(), control.clone());
             slot.begin();
         }
+        self.persist();
         self.emit(DomainEvent::DownloadResumed { id: id.clone() });
         self.run_transfer(id, control, slot)
     }
@@ -430,6 +485,7 @@ impl DownloadService {
             (running, control.is_some())
         };
         self.drop_transfer_slot(id)?;
+        self.persist();
         self.emit(DomainEvent::DownloadCancelled { id: id.clone() });
         if !was_running && !had_control {
             let destination = self.destination(id)?;
@@ -447,6 +503,7 @@ impl DownloadService {
             .ok_or(ApplicationError::DownloadNotFound)?;
         download.requeue()?;
         drop(state);
+        self.persist();
         self.emit(DomainEvent::QueueChanged);
         Ok(())
     }
@@ -476,6 +533,7 @@ impl DownloadService {
             state.queue.remove(id)?;
             destination
         };
+        self.persist();
         self.inner.ports.storage.discard(&destination)?;
         self.controls()?.remove(id);
         self.drop_transfer_slot(id)?;
@@ -617,6 +675,7 @@ impl DownloadService {
             download.complete()?;
         }
         self.drop_transfer_slot(id)?;
+        self.persist();
         self.inner.ports.logger.info("download completed");
         self.emit(DomainEvent::DownloadCompleted { id: id.clone() });
         self.emit(DomainEvent::QueueChanged);
@@ -636,6 +695,7 @@ impl DownloadService {
             download.stop_timing(now);
             download.fail(message.clone())?;
         }
+        self.persist();
         self.inner.ports.logger.error("download failed");
         self.emit(DomainEvent::DownloadFailed {
             id: id.clone(),
@@ -685,6 +745,34 @@ impl DownloadService {
             .values()
             .map(|download| download.destination().to_path_buf())
             .collect())
+    }
+
+    /// Writes the current download list. Persistence failures never undo a state change.
+    fn persist(&self) {
+        let _guard = match self.inner.persistence.lock() {
+            Ok(guard) => guard,
+            Err(poison) => poison.into_inner(),
+        };
+        let now = self.now();
+        let records = match self.state() {
+            Ok(state) => ordered_downloads(&state)
+                .into_iter()
+                .map(|download| download.snapshot(now))
+                .collect::<Vec<_>>(),
+            Err(error) => {
+                self.inner
+                    .ports
+                    .logger
+                    .warn(&format!("could not snapshot the downloads: {error}"));
+                return;
+            }
+        };
+        if let Err(error) = self.inner.ports.downloads.save(&records) {
+            self.inner
+                .ports
+                .logger
+                .warn(&format!("could not save the download list: {error}"));
+        }
     }
 
     fn state(&self) -> Result<std::sync::MutexGuard<'_, ServiceState>, ApplicationError> {
@@ -769,9 +857,67 @@ fn corrected_path(destination: &std::path::Path, extension: Option<&str>) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::commands::test_support::{fixture, fixture_with, Gate, GateTransport};
     use crate::application::config::Config;
     use crate::domain::download::DownloadId;
     use crate::domain::errors::DomainError;
+    use std::thread;
+
+    #[test]
+    fn queued_download_survives_a_restart() {
+        let test = fixture();
+        let id = test
+            .service
+            .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
+            .expect("queued");
+
+        let restarted = test.restarted_service();
+        let downloads = restarted.list_downloads().expect("list");
+
+        assert_eq!(downloads.len(), 1);
+        assert_eq!(downloads[0].id(), &id);
+        assert_eq!(downloads[0].state(), DownloadState::Queued);
+    }
+
+    #[test]
+    fn cancelled_download_survives_a_restart() {
+        let test = fixture();
+        let id = test
+            .service
+            .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
+            .expect("queued");
+        test.service.cancel(&id).expect("cancel");
+
+        let restarted = test.restarted_service();
+        let downloads = restarted.list_downloads().expect("list");
+
+        assert_eq!(downloads.len(), 1);
+        assert_eq!(downloads[0].state(), DownloadState::Cancelled);
+    }
+
+    #[test]
+    fn paused_download_survives_a_restart() {
+        let gate = Arc::new(Gate::default());
+        let test = fixture_with(Arc::new(GateTransport(gate.clone())), Config::default());
+        let id = test
+            .service
+            .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
+            .expect("queued");
+        let service = test.service.clone();
+        let worker_id = id.clone();
+        let worker = thread::spawn(move || service.start(&worker_id));
+        gate.wait_entered(1);
+        test.service.pause(&id).expect("pause");
+        gate.release();
+        worker.join().expect("join").expect("start");
+
+        let restarted = test.restarted_service();
+        let downloads = restarted.list_downloads().expect("list");
+
+        assert_eq!(downloads.len(), 1);
+        assert_eq!(downloads[0].id(), &id);
+        assert_eq!(downloads[0].state(), DownloadState::Paused);
+    }
 
     #[test]
     fn system_theme_follows_the_operating_system() {

@@ -2,6 +2,7 @@
 
 pub mod catalog;
 pub mod config_repository;
+pub mod download_repository;
 pub mod logger;
 pub mod paths;
 pub mod storage;

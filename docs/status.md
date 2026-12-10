@@ -15,6 +15,7 @@ The repository now contains the Rust workspace described by the design documents
 - Typed errors at every module boundary.
 - Embedded English catalog with English fallback; `locales/en.json`.
 - JSON configuration with defaults, field-level recovery, atomic save and round-trip tests.
+- Download list persisted to `downloads.json` outside the configuration, restored on startup with paused downloads resumable after a restart.
 - `AppPaths` for Windows and Linux configuration, log and download locations.
 - Tracing logger with daily rotation, bounded retention and a flush guard.
 - Filesystem storage using sibling `.part` files with resume and atomic publication.

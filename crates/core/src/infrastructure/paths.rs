@@ -28,6 +28,7 @@ pub enum PathsError {
 pub struct AppPaths {
     config_dir: PathBuf,
     logs_dir: PathBuf,
+    state_dir: PathBuf,
     downloads_dir: PathBuf,
 }
 
@@ -42,7 +43,7 @@ impl AppPaths {
         let base = local.join(APP_DIR_NAME);
         let logs = base.join("logs");
         let downloads = dirs::download_dir().ok_or(PathsError::NoDownloads)?;
-        Ok(Self::from_roots(base, logs, downloads))
+        Ok(Self::from_roots(base.clone(), logs, base, downloads))
     }
 
     /// Resolves paths from the current platform environment.
@@ -60,15 +61,22 @@ impl AppPaths {
         Ok(Self::from_roots(
             config_root.join("dafa"),
             state_root.join("dafa").join("logs"),
+            state_root.join("dafa"),
             downloads,
         ))
     }
 
     /// Builds paths from explicit roots, used by tests and adapters.
-    pub fn from_roots(config_dir: PathBuf, logs_dir: PathBuf, downloads_dir: PathBuf) -> Self {
+    pub fn from_roots(
+        config_dir: PathBuf,
+        logs_dir: PathBuf,
+        state_dir: PathBuf,
+        downloads_dir: PathBuf,
+    ) -> Self {
         Self {
             config_dir,
             logs_dir,
+            state_dir,
             downloads_dir,
         }
     }
@@ -81,6 +89,11 @@ impl AppPaths {
     /// Directory that holds rotated log files.
     pub fn logs_dir(&self) -> &Path {
         &self.logs_dir
+    }
+
+    /// Directory that holds mutable application state, such as the download list.
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
     }
 
     /// Default destination directory for downloads.
@@ -98,11 +111,13 @@ mod tests {
         let paths = AppPaths::from_roots(
             PathBuf::from("config"),
             PathBuf::from("logs"),
+            PathBuf::from("state"),
             PathBuf::from("downloads"),
         );
 
         assert_eq!(paths.config_dir(), Path::new("config"));
         assert_eq!(paths.logs_dir(), Path::new("logs"));
+        assert_eq!(paths.state_dir(), Path::new("state"));
         assert_eq!(paths.downloads_dir(), Path::new("downloads"));
     }
 }

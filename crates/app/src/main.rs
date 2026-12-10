@@ -17,9 +17,10 @@ use std::time::Duration;
 
 use dafa_core::{
     init_logging, AppPaths, Catalog, CommandContext, CommandDispatcher, ConfigRepository,
-    DownloadService, DownloadStorage, DownloadTransport, FsStorage, HttpTransport, IdGenerator,
-    JsonConfigRepository, Logger, ServicePorts, SettingsService, SystemClock, SystemFileOpener,
-    TracingLogger, TranslationProvider, UuidIdGenerator,
+    DownloadRepository, DownloadService, DownloadStorage, DownloadTransport, FsStorage,
+    HttpTransport, IdGenerator, JsonConfigRepository, JsonDownloadRepository, Logger, ServicePorts,
+    SettingsService, SystemClock, SystemFileOpener, TracingLogger, TranslationProvider,
+    UuidIdGenerator,
 };
 use eframe::egui;
 
@@ -52,6 +53,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     let logger: Arc<dyn Logger> = Arc::new(TracingLogger);
     let catalog = Arc::new(Catalog::embedded()?);
     let settings = Arc::new(SettingsService::new(repository, logger.clone())?);
+    let downloads: Arc<dyn DownloadRepository> =
+        Arc::new(JsonDownloadRepository::new(paths.state_dir().to_path_buf()));
 
     let storage: Arc<dyn DownloadStorage> = Arc::new(FsStorage);
     let transport: Arc<dyn DownloadTransport> = Arc::new(HttpTransport::new(storage.clone())?);
@@ -68,6 +71,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             clock,
             ids,
             logger,
+            downloads,
             transfer_wait_timeout: Duration::from_secs(5),
         },
         current,

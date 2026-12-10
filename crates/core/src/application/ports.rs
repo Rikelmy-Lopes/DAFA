@@ -6,7 +6,7 @@ use std::time::SystemTime;
 use thiserror::Error;
 
 use crate::application::config::{Config, ConfigError};
-use crate::domain::download::DownloadId;
+use crate::domain::download::{DownloadId, DownloadSnapshot};
 
 /// Network transfer failure.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -140,6 +140,28 @@ pub trait DownloadStorage: Send + Sync {
 pub trait FileOpener: Send + Sync {
     /// Opens `path` with the associated program and returns a typed failure.
     fn open(&self, path: &Path) -> Result<(), OpenError>;
+}
+
+/// Download snapshot storage failure.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum DownloadRepositoryError {
+    /// The persisted file could not be read.
+    #[error("could not read downloads: {0}")]
+    Read(String),
+    /// The persisted file could not be written.
+    #[error("could not write downloads: {0}")]
+    Write(String),
+    /// The persisted file is not valid download data.
+    #[error("downloads file is malformed: {0}")]
+    Malformed(String),
+}
+
+/// Persistent download list, kept separate from the configuration file.
+pub trait DownloadRepository: Send + Sync {
+    /// Loads every stored download. A missing file is an empty list.
+    fn load(&self) -> Result<Vec<DownloadSnapshot>, DownloadRepositoryError>;
+    /// Replaces the stored list atomically.
+    fn save(&self, downloads: &[DownloadSnapshot]) -> Result<(), DownloadRepositoryError>;
 }
 
 /// Persistent configuration storage.

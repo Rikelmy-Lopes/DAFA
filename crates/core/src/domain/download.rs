@@ -80,6 +80,27 @@ pub struct Download {
     active_since: Option<SystemTime>,
 }
 
+/// Persisted description of one download, used to restore the queue after a restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadSnapshot {
+    /// Stable identifier.
+    pub id: DownloadId,
+    /// Source URL.
+    pub url: String,
+    /// Final destination path.
+    pub destination: PathBuf,
+    /// Lifecycle state at the moment of the snapshot.
+    pub state: DownloadState,
+    /// Bytes transferred so far.
+    pub downloaded: u64,
+    /// Total bytes when known.
+    pub total: Option<u64>,
+    /// Last failure message, when any.
+    pub last_error: Option<String>,
+    /// Accumulated transfer time.
+    pub elapsed: Duration,
+}
+
 impl Download {
     /// Creates a queued download after validating its inputs.
     pub fn new(
@@ -102,6 +123,54 @@ impl Download {
             elapsed: Duration::ZERO,
             active_since: None,
         })
+    }
+
+    /// Rebuilds a download from persisted data.
+    ///
+    /// A snapshot taken while running is restored as paused: no transfer exists
+    /// after a restart, so only an explicit resume may move it back to running.
+    pub fn restore(snapshot: DownloadSnapshot) -> Result<Self, DomainError> {
+        if snapshot.url.trim().is_empty() {
+            return Err(DomainError::EmptyUrl);
+        }
+        if let Some(total) = snapshot.total {
+            if snapshot.downloaded > total {
+                return Err(DomainError::InvalidProgress {
+                    downloaded: snapshot.downloaded,
+                    total: Some(total),
+                });
+            }
+        }
+        let state = if snapshot.state == DownloadState::Running {
+            DownloadState::Paused
+        } else {
+            snapshot.state
+        };
+        Ok(Self {
+            id: snapshot.id,
+            url: snapshot.url,
+            destination: snapshot.destination,
+            state,
+            downloaded: snapshot.downloaded,
+            total: snapshot.total,
+            last_error: snapshot.last_error,
+            elapsed: snapshot.elapsed,
+            active_since: None,
+        })
+    }
+
+    /// Captures the state that must survive a restart.
+    pub fn snapshot(&self, now: SystemTime) -> DownloadSnapshot {
+        DownloadSnapshot {
+            id: self.id.clone(),
+            url: self.url.clone(),
+            destination: self.destination.clone(),
+            state: self.state,
+            downloaded: self.downloaded,
+            total: self.total,
+            last_error: self.last_error.clone(),
+            elapsed: self.elapsed(now),
+        }
     }
 
     /// Returns the stable identifier.
@@ -398,6 +467,60 @@ mod tests {
             download.elapsed(start + Duration::from_secs(12)),
             Duration::from_secs(7)
         );
+    }
+
+    #[test]
+    fn restored_running_download_starts_paused() {
+        let snapshot = DownloadSnapshot {
+            id: DownloadId::new("dl-1").expect("valid id"),
+            url: "https://example.test/file.bin".to_owned(),
+            destination: PathBuf::from("file.bin"),
+            state: DownloadState::Running,
+            downloaded: 4,
+            total: Some(10),
+            last_error: None,
+            elapsed: Duration::from_secs(3),
+        };
+
+        let download = Download::restore(snapshot).expect("restore");
+
+        assert_eq!(download.state(), DownloadState::Paused);
+        assert_eq!(download.downloaded(), 4);
+        assert_eq!(download.total(), Some(10));
+    }
+
+    #[test]
+    fn restored_progress_cannot_exceed_the_total() {
+        let snapshot = DownloadSnapshot {
+            id: DownloadId::new("dl-1").expect("valid id"),
+            url: "https://example.test/file.bin".to_owned(),
+            destination: PathBuf::from("file.bin"),
+            state: DownloadState::Paused,
+            downloaded: 11,
+            total: Some(10),
+            last_error: None,
+            elapsed: Duration::ZERO,
+        };
+
+        assert!(Download::restore(snapshot).is_err());
+    }
+
+    #[test]
+    fn snapshot_round_trips_through_restore() {
+        let mut download = download();
+        download.start().expect("start");
+        download.begin_timing(SystemTime::UNIX_EPOCH);
+        download
+            .record_progress(4, Some(10))
+            .expect("record progress");
+
+        let restored =
+            Download::restore(download.snapshot(SystemTime::UNIX_EPOCH)).expect("restore");
+
+        assert_eq!(restored.state(), DownloadState::Paused);
+        assert_eq!(restored.downloaded(), 4);
+        assert_eq!(restored.total(), Some(10));
+        assert_eq!(restored.destination(), download.destination());
     }
 
     #[test]
