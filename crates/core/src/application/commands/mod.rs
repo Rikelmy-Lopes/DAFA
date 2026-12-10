@@ -45,7 +45,7 @@ pub(crate) mod test_support {
         mpsc::{self, Receiver},
         Arc, Barrier, Condvar, Mutex,
     };
-    use std::time::SystemTime;
+    use std::time::{Duration, SystemTime};
 
     use crate::application::config::Config;
     use crate::application::events::DomainEvent;
@@ -72,6 +72,14 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn fixture_with(transport: Arc<dyn DownloadTransport>, config: Config) -> Fixture {
+        fixture_with_timeout(transport, config, Duration::from_secs(5))
+    }
+
+    pub(crate) fn fixture_with_timeout(
+        transport: Arc<dyn DownloadTransport>,
+        config: Config,
+        transfer_wait_timeout: Duration,
+    ) -> Fixture {
         let (sender, receiver) = mpsc::channel();
         let storage = Arc::new(MemoryStorage::default());
         let service = Arc::new(
@@ -82,6 +90,7 @@ pub(crate) mod test_support {
                     clock: Arc::new(FixedClock),
                     ids: Arc::new(SequentialIds::default()),
                     logger: Arc::new(NoopLogger),
+                    transfer_wait_timeout,
                 },
                 config.clone(),
                 sender,
@@ -201,6 +210,30 @@ pub(crate) mod test_support {
             self.0.wait();
             if cancelled() {
                 return Err(TransportError::Cancelled);
+            }
+            on_progress(10, Some(10));
+            Ok(TransferOutcome {
+                downloaded: 10,
+                total: Some(10),
+                extension: Some("jpg".to_owned()),
+            })
+        }
+    }
+
+    #[derive(Default)]
+    pub(crate) struct PanicOnceTransport {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl DownloadTransport for PanicOnceTransport {
+        fn download(
+            &self,
+            _request: &TransferRequest,
+            on_progress: &mut dyn FnMut(u64, Option<u64>),
+            _cancelled: &dyn Fn() -> bool,
+        ) -> Result<TransferOutcome, TransportError> {
+            if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                panic!("transport panic");
             }
             on_progress(10, Some(10));
             Ok(TransferOutcome {
@@ -375,6 +408,14 @@ pub(crate) mod test_support {
                 .expect("lock")
                 .try_iter()
                 .collect::<Vec<_>>()
+        }
+
+        /// Waits up to `timeout` for the next domain event.
+        pub(crate) fn recv_event_timeout(
+            &self,
+            timeout: Duration,
+        ) -> Result<DomainEvent, std::sync::mpsc::RecvTimeoutError> {
+            self.receiver.lock().expect("lock").recv_timeout(timeout)
         }
     }
 }

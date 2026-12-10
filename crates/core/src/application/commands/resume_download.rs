@@ -32,14 +32,15 @@ mod tests {
     use crate::application::commands::pause_download::PauseDownload;
     use crate::application::commands::start_download::StartDownload;
     use crate::application::commands::test_support::{
-        fixture, fixture_with, Fixture, Gate, GateTransport,
+        fixture, fixture_with, fixture_with_timeout, Fixture, Gate, GateTransport, GatedTransport,
+        PanicOnceTransport,
     };
     use crate::application::config::Config;
     use crate::application::errors::ApplicationError;
     use crate::application::events::DomainEvent;
     use crate::domain::download::DownloadState;
     use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::sync::{Arc, Barrier};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -49,15 +50,12 @@ mod tests {
     /// waiting on it proves the paused transfer is already stale.
     fn wait_for_resumed(test: &Fixture) {
         let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            if test
-                .drain()
-                .iter()
-                .any(|event| matches!(event, DomainEvent::DownloadResumed { .. }))
-            {
-                return;
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            match test.recv_event_timeout(remaining) {
+                Ok(DomainEvent::DownloadResumed { .. }) => return,
+                Ok(_) => {}
+                Err(_) => break,
             }
-            thread::sleep(Duration::from_millis(1));
         }
         panic!("download was never resumed");
     }
@@ -134,7 +132,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_the_partial_file_when_resumed_before_the_paused_transfer_ends() {
+    fn keeps_the_partial_file_when_the_resume_waits_for_the_pause_to_finish() {
         let gate = Arc::new(Gate::default());
         let test = fixture_with(Arc::new(GateTransport(gate.clone())), Config::default());
         let id = test
@@ -156,15 +154,119 @@ mod tests {
         let resume_id = id.clone();
         let resume_worker =
             thread::spawn(move || ResumeDownload::new(resume_id).execute(&resume_context));
-        // Resume wins the state race before the paused transfer returns.
-        wait_for_resumed(&test);
 
         gate.release();
+        wait_for_resumed(&test);
         start_worker.join().expect("join start").expect("start");
         resume_worker.join().expect("join resume").expect("resume");
 
         let discarded = test.storage.discarded.lock().expect("lock");
         assert!(!discarded.iter().any(|path| path == &destination));
+        assert_eq!(
+            test.service.list_downloads().expect("list")[0].state(),
+            DownloadState::Completed
+        );
+    }
+
+    #[test]
+    fn pause_on_the_new_run_succeeds_after_the_old_transfer_ends() {
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let transport = Arc::new(GatedTransport::new(entered.clone(), release.clone()));
+        let test = fixture_with(transport, Config::default());
+        let id = test
+            .service
+            .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
+            .expect("queued");
+        let start_context = test.context();
+        let start_id = id.clone();
+        let start_worker =
+            thread::spawn(move || StartDownload::new(start_id).execute(&start_context));
+        entered.wait();
+
+        PauseDownload::new(id.clone())
+            .execute(&test.context())
+            .expect("first pause");
+
+        let resume_context = test.context();
+        let resume_id = id.clone();
+        let resume_worker =
+            thread::spawn(move || ResumeDownload::new(resume_id).execute(&resume_context));
+
+        // Release the paused transfer. Resume waits for its slot, then starts a
+        // second transfer with a fresh cancellation flag.
+        release.wait();
+        entered.wait();
+
+        PauseDownload::new(id)
+            .execute(&test.context())
+            .expect("second pause must find the new cancellation flag");
+
+        release.wait();
+        start_worker.join().expect("join start").expect("start");
+        resume_worker.join().expect("join resume").expect("resume");
+
+        assert_eq!(
+            test.service.list_downloads().expect("list")[0].state(),
+            DownloadState::Paused
+        );
+    }
+
+    #[test]
+    fn times_out_when_the_previous_transfer_never_returns() {
+        let gate = Arc::new(Gate::default());
+        let test = fixture_with_timeout(
+            Arc::new(GateTransport(gate.clone())),
+            Config::default(),
+            Duration::ZERO,
+        );
+        let id = test
+            .service
+            .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
+            .expect("queued");
+        let start_context = test.context();
+        let start_id = id.clone();
+        let start_worker =
+            thread::spawn(move || StartDownload::new(start_id).execute(&start_context));
+        gate.wait_entered(1);
+        PauseDownload::new(id.clone())
+            .execute(&test.context())
+            .expect("pause");
+
+        let result = ResumeDownload::new(id).execute(&test.context());
+
+        assert!(matches!(
+            result,
+            Err(ApplicationError::PreviousTransferStillRunning)
+        ));
+        assert_eq!(
+            test.service.list_downloads().expect("list")[0].state(),
+            DownloadState::Paused
+        );
+        gate.release();
+        start_worker.join().expect("join start").expect("start");
+    }
+
+    #[test]
+    fn a_panicking_transfer_does_not_block_the_next_resume() {
+        let test = fixture_with(Arc::new(PanicOnceTransport::default()), Config::default());
+        let id = test
+            .service
+            .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
+            .expect("queued");
+        let start_context = test.context();
+        let start_id = id.clone();
+        let start_worker =
+            thread::spawn(move || StartDownload::new(start_id).execute(&start_context));
+        assert!(start_worker.join().is_err());
+
+        PauseDownload::new(id.clone())
+            .execute(&test.context())
+            .expect("pause");
+        ResumeDownload::new(id)
+            .execute(&test.context())
+            .expect("resume after panic");
+
         assert_eq!(
             test.service.list_downloads().expect("list")[0].state(),
             DownloadState::Completed

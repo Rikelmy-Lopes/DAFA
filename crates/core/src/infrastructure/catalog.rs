@@ -114,6 +114,7 @@ mod tests {
             "downloads.action.retry",
             "downloads.action.remove",
             "downloads.elapsed",
+            "error.transfer_still_running",
             "error.open",
             "error.download_not_completed",
             "settings.title",

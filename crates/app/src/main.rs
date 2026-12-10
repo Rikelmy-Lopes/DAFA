@@ -13,6 +13,7 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use dafa_core::{
     init_logging, AppPaths, Catalog, CommandContext, CommandDispatcher, ConfigRepository,
@@ -67,6 +68,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             clock,
             ids,
             logger,
+            transfer_wait_timeout: Duration::from_secs(5),
         },
         current,
         event_sender,

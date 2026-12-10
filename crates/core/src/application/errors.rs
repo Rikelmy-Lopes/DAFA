@@ -21,6 +21,9 @@ pub enum ApplicationError {
     /// The configured concurrency limit is already in use.
     #[error("concurrency limit reached")]
     ConcurrencyLimitReached,
+    /// The previous transfer did not stop within the configured wait limit.
+    #[error("previous transfer is still running")]
+    PreviousTransferStillRunning,
     /// Only a finished download can be opened.
     #[error("download is not completed")]
     DownloadNotCompleted,

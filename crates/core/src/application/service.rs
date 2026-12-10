@@ -2,10 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::SystemTime;
+use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use url::Url;
 
@@ -31,6 +31,8 @@ pub struct ServicePorts {
     pub ids: Arc<dyn IdGenerator>,
     /// Structured logger.
     pub logger: Arc<dyn Logger>,
+    /// Longest a start or resume waits for the previous transfer to exit.
+    pub transfer_wait_timeout: Duration,
 }
 
 struct ServiceState {
@@ -38,16 +40,121 @@ struct ServiceState {
     queue: Queue,
 }
 
-type TransferLocks = BTreeMap<DownloadId, Arc<Mutex<()>>>;
+/// Why a transfer was stopped. Cleanup uses this, never the download's later state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopIntent {
+    /// Paused by the user: keep the partial file for a resume.
+    Keep,
+    /// Cancelled or removed: delete the partial file.
+    Discard,
+}
+
+/// Cancellation flag and stop reason owned by exactly one transfer run.
+struct TransferControl {
+    flag: AtomicBool,
+    intent: AtomicU8,
+}
+
+impl TransferControl {
+    fn new() -> Self {
+        Self {
+            flag: AtomicBool::new(false),
+            intent: AtomicU8::new(StopIntent::Keep as u8),
+        }
+    }
+
+    /// Records the reason before raising the flag, so the worker never sees a stop without it.
+    fn stop(&self, intent: StopIntent) {
+        self.intent.store(intent as u8, Ordering::SeqCst);
+        self.flag.store(true, Ordering::SeqCst);
+    }
+
+    fn stopped(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    fn intent(&self) -> StopIntent {
+        if self.intent.load(Ordering::SeqCst) == StopIntent::Discard as u8 {
+            StopIntent::Discard
+        } else {
+            StopIntent::Keep
+        }
+    }
+}
+
+/// Active-transfer marker and completion signal for one download.
+#[derive(Default)]
+struct TransferSlot {
+    running: Mutex<bool>,
+    finished: Condvar,
+}
+
+impl TransferSlot {
+    /// Marks the slot busy. Call under the state lock so a pause cannot interleave.
+    fn begin(&self) {
+        *lock_unpoisoned(&self.running) = true;
+    }
+
+    fn end(&self) {
+        *lock_unpoisoned(&self.running) = false;
+        self.finished.notify_all();
+    }
+
+    /// Waits until no transfer runs, returning false when the timeout expires.
+    fn wait_idle(&self, timeout: Duration) -> bool {
+        let start = Instant::now();
+        let mut running = lock_unpoisoned(&self.running);
+        loop {
+            if !*running {
+                return true;
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, timed_out) = self
+                .finished
+                .wait_timeout(running, remaining)
+                .unwrap_or_else(|poison| poison.into_inner());
+            running = guard;
+            if timed_out.timed_out() && *running {
+                return false;
+            }
+        }
+    }
+}
+
+/// Releases the transfer slot even when the transport panics.
+struct ActiveTransfer {
+    slot: Arc<TransferSlot>,
+}
+
+impl ActiveTransfer {
+    fn new(slot: Arc<TransferSlot>) -> Self {
+        Self { slot }
+    }
+}
+
+impl Drop for ActiveTransfer {
+    fn drop(&mut self) {
+        self.slot.end();
+    }
+}
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+type Transfers = BTreeMap<DownloadId, Arc<TransferSlot>>;
 
 struct Inner {
     ports: ServicePorts,
     config: RwLock<Config>,
     state: Mutex<ServiceState>,
-    cancellations: Mutex<BTreeMap<DownloadId, Arc<AtomicBool>>>,
+    controls: Mutex<BTreeMap<DownloadId, Arc<TransferControl>>>,
     // One transfer may keep writing to the partial file after it is cancelled.
-    // This lock makes the next transfer wait until the previous one returns.
-    transfer_locks: Mutex<TransferLocks>,
+    // The next transfer waits on this slot until the previous one returns.
+    transfers: Mutex<Transfers>,
     events: Sender<DomainEvent>,
 }
 
@@ -88,8 +195,8 @@ impl DownloadService {
                 downloads: BTreeMap::new(),
                 queue,
             }),
-            cancellations: Mutex::new(BTreeMap::new()),
-            transfer_locks: Mutex::new(BTreeMap::new()),
+            controls: Mutex::new(BTreeMap::new()),
+            transfers: Mutex::new(BTreeMap::new()),
             events,
         };
         Ok(Self {
@@ -206,7 +313,8 @@ impl DownloadService {
 
     /// Starts a queued download and runs its transfer to completion.
     pub fn start(&self, id: &DownloadId) -> Result<(), ApplicationError> {
-        let flag = Arc::new(AtomicBool::new(false));
+        let slot = self.idle_transfer_slot(id)?;
+        let control = Arc::new(TransferControl::new());
         let now = self.now();
         {
             let mut state = self.state()?;
@@ -217,18 +325,19 @@ impl DownloadService {
                 .ok_or(ApplicationError::DownloadNotFound)?;
             download.start()?;
             download.begin_timing(now);
+            // Register and activate together so pause cannot observe a running
+            // download without a cancellation flag.
+            self.controls()?.insert(id.clone(), control.clone());
+            slot.begin();
         }
-        self.cancellations()?.insert(id.clone(), flag.clone());
         self.emit(DomainEvent::DownloadStarted { id: id.clone() });
-        self.run_transfer(id, flag)
+        self.run_transfer(id, control, slot)
     }
 
     /// Pauses a running download.
     pub fn pause(&self, id: &DownloadId) -> Result<(), ApplicationError> {
         let now = self.now();
         {
-            // Validate the transition before installing the cancellation flag, so a
-            // queued download reports InvalidTransition instead of NotFound.
             let mut state = self.state()?;
             let download = state
                 .downloads
@@ -237,23 +346,45 @@ impl DownloadService {
             if download.state() != DownloadState::Running {
                 download.pause()?;
             }
+            let control = self
+                .controls()?
+                .get(id)
+                .cloned()
+                .ok_or(ApplicationError::DownloadNotFound)?;
+            // Stop intent, flag and state change happen under one state lock. The
+            // worker sees Keep before it can observe the running state ending.
+            control.stop(StopIntent::Keep);
+            download.pause()?;
+            download.stop_timing(now);
         }
-        let flag = self.cancel_flag(id)?;
-        flag.store(true, Ordering::SeqCst);
-        let mut state = self.state()?;
-        let download = state
-            .downloads
-            .get_mut(id)
-            .ok_or(ApplicationError::DownloadNotFound)?;
-        download.pause()?;
-        download.stop_timing(now);
         self.emit(DomainEvent::DownloadPaused { id: id.clone() });
         Ok(())
     }
 
     /// Resumes a paused download.
     pub fn resume(&self, id: &DownloadId) -> Result<(), ApplicationError> {
-        let flag = Arc::new(AtomicBool::new(false));
+        // Reject impossible resumes before waiting, so a full queue or a wrong
+        // state fails fast instead of timing out.
+        {
+            let state = self.state()?;
+            ensure_capacity(&state, id)?;
+            let download = state
+                .downloads
+                .get(id)
+                .ok_or(ApplicationError::DownloadNotFound)?;
+            if download.state() != DownloadState::Paused {
+                return Err(ApplicationError::Domain(
+                    crate::domain::errors::DomainError::InvalidTransition {
+                        id: id.clone(),
+                        from: download.state(),
+                        to: DownloadState::Running,
+                    },
+                ));
+            }
+        }
+        // Wait before touching the state so a timeout leaves the download paused.
+        let slot = self.idle_transfer_slot(id)?;
+        let control = Arc::new(TransferControl::new());
         let now = self.now();
         {
             let mut state = self.state()?;
@@ -264,31 +395,43 @@ impl DownloadService {
                 .ok_or(ApplicationError::DownloadNotFound)?;
             download.resume()?;
             download.begin_timing(now);
+            self.controls()?.insert(id.clone(), control.clone());
+            slot.begin();
         }
-        self.cancellations()?.insert(id.clone(), flag.clone());
         self.emit(DomainEvent::DownloadResumed { id: id.clone() });
-        self.run_transfer(id, flag)
+        self.run_transfer(id, control, slot)
     }
 
     /// Cancels a download and removes partial data once it is safe.
     pub fn cancel(&self, id: &DownloadId) -> Result<(), ApplicationError> {
         let now = self.now();
-        let was_running = {
+        let (was_running, had_control) = {
             let mut state = self.state()?;
             let download = state
                 .downloads
                 .get_mut(id)
                 .ok_or(ApplicationError::DownloadNotFound)?;
             let running = download.state() == DownloadState::Running;
+            if !matches!(
+                download.state(),
+                DownloadState::Queued
+                    | DownloadState::Running
+                    | DownloadState::Paused
+                    | DownloadState::Failed
+            ) {
+                download.cancel()?;
+            }
+            let control = self.controls()?.get(id).cloned();
+            if let Some(control) = &control {
+                control.stop(StopIntent::Discard);
+            }
             download.cancel()?;
             download.stop_timing(now);
-            running
+            (running, control.is_some())
         };
-        if let Ok(flag) = self.cancel_flag(id) {
-            flag.store(true, Ordering::SeqCst);
-        }
+        self.drop_transfer_slot(id)?;
         self.emit(DomainEvent::DownloadCancelled { id: id.clone() });
-        if !was_running {
+        if !was_running && !had_control {
             let destination = self.destination(id)?;
             self.inner.ports.storage.discard(&destination)?;
         }
@@ -325,26 +468,28 @@ impl DownloadService {
                     },
                 ));
             }
+            if let Some(control) = self.controls()?.get(id).cloned() {
+                control.stop(StopIntent::Discard);
+            }
             let destination = download.destination().to_path_buf();
             state.downloads.remove(id);
             state.queue.remove(id)?;
             destination
         };
-        if let Ok(flag) = self.cancel_flag(id) {
-            flag.store(true, Ordering::SeqCst);
-        }
         self.inner.ports.storage.discard(&destination)?;
-        self.cancellations()?.remove(id);
-        self.transfer_locks()?.remove(id);
+        self.controls()?.remove(id);
+        self.drop_transfer_slot(id)?;
         self.emit(DomainEvent::QueueChanged);
         Ok(())
     }
 
-    fn run_transfer(&self, id: &DownloadId, flag: Arc<AtomicBool>) -> Result<(), ApplicationError> {
-        let transfer_lock = self.transfer_lock(id)?;
-        let _transfer = transfer_lock
-            .lock()
-            .map_err(|_| ApplicationError::LockPoisoned)?;
+    fn run_transfer(
+        &self,
+        id: &DownloadId,
+        control: Arc<TransferControl>,
+        slot: Arc<TransferSlot>,
+    ) -> Result<(), ApplicationError> {
+        let _active = ActiveTransfer::new(slot);
         let request = {
             let state = self.state()?;
             let download = state
@@ -363,8 +508,8 @@ impl DownloadService {
                 segment_count,
             }
         };
-        let cancellation = flag.clone();
-        let cancelled = move || cancellation.load(Ordering::SeqCst);
+        let cancellation = control.clone();
+        let cancelled = move || cancellation.stopped();
         let result = self.inner.ports.transport.download(
             &request,
             &mut |downloaded, total| {
@@ -373,24 +518,25 @@ impl DownloadService {
             &cancelled,
         );
 
-        // A newer transfer may already own this download (pause then resume). Only
-        // the transfer whose flag is still registered may clean up or publish; an
-        // older one must leave the partial file for its successor.
-        let owns_transfer = self.owns_transfer(id, &flag);
-        if !owns_transfer {
-            return Ok(());
+        let current = self.controls()?.get(id).cloned();
+        match current {
+            Some(current) if Arc::ptr_eq(&current, &control) => {
+                self.controls()?.remove(id);
+            }
+            Some(_) => {
+                // A newer run owns the download (pause then resume): leave the
+                // partial file for it.
+                return Ok(());
+            }
+            None => {
+                // The registry entry was removed. This run still owns its bytes.
+                self.inner.ports.storage.discard(&request.destination)?;
+                return Ok(());
+            }
         }
-        let was_cancelled = self.cancelled(id, &flag);
-        let paused = self
-            .state()
-            .ok()
-            .and_then(|state| state.downloads.get(id).map(|download| download.state()))
-            .map(|state| state == DownloadState::Paused)
-            .unwrap_or(false);
-        self.cancellations()?.remove(id);
 
-        if was_cancelled {
-            if !paused {
+        if control.stopped() {
+            if control.intent() == StopIntent::Discard {
                 self.inner.ports.storage.discard(&request.destination)?;
             }
             return Ok(());
@@ -470,6 +616,7 @@ impl DownloadService {
             download.set_destination(destination.to_path_buf());
             download.complete()?;
         }
+        self.drop_transfer_slot(id)?;
         self.inner.ports.logger.info("download completed");
         self.emit(DomainEvent::DownloadCompleted { id: id.clone() });
         self.emit(DomainEvent::QueueChanged);
@@ -521,21 +668,6 @@ impl DownloadService {
         Ok(())
     }
 
-    fn cancelled(&self, id: &DownloadId, flag: &AtomicBool) -> bool {
-        if flag.load(Ordering::SeqCst) {
-            return true;
-        }
-        self.state()
-            .ok()
-            .and_then(|state| {
-                state
-                    .downloads
-                    .get(id)
-                    .map(|download| download.state() == DownloadState::Cancelled)
-            })
-            .unwrap_or(true)
-    }
-
     fn destination(&self, id: &DownloadId) -> Result<PathBuf, ApplicationError> {
         let state = self.state()?;
         state
@@ -562,45 +694,47 @@ impl DownloadService {
             .map_err(|_| ApplicationError::LockPoisoned)
     }
 
-    fn cancellations(
+    fn controls(
         &self,
-    ) -> Result<std::sync::MutexGuard<'_, BTreeMap<DownloadId, Arc<AtomicBool>>>, ApplicationError>
-    {
+    ) -> Result<
+        std::sync::MutexGuard<'_, BTreeMap<DownloadId, Arc<TransferControl>>>,
+        ApplicationError,
+    > {
         self.inner
-            .cancellations
+            .controls
             .lock()
             .map_err(|_| ApplicationError::LockPoisoned)
     }
 
-    fn cancel_flag(&self, id: &DownloadId) -> Result<Arc<AtomicBool>, ApplicationError> {
-        self.cancellations()?
-            .get(id)
-            .cloned()
-            .ok_or(ApplicationError::DownloadNotFound)
-    }
-
-    /// Returns the single transfer lock for a download, creating it on first use.
-    fn transfer_lock(&self, id: &DownloadId) -> Result<Arc<Mutex<()>>, ApplicationError> {
-        let mut locks = self.transfer_locks()?;
-        Ok(locks
+    /// Returns the active-transfer slot, creating it on first use.
+    fn transfer_slot(&self, id: &DownloadId) -> Result<Arc<TransferSlot>, ApplicationError> {
+        let mut transfers = self.transfers()?;
+        Ok(transfers
             .entry(id.clone())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .or_insert_with(|| Arc::new(TransferSlot::default()))
             .clone())
     }
 
-    fn transfer_locks(&self) -> Result<std::sync::MutexGuard<'_, TransferLocks>, ApplicationError> {
+    /// Waits for the previous transfer with the configured limit.
+    fn idle_transfer_slot(&self, id: &DownloadId) -> Result<Arc<TransferSlot>, ApplicationError> {
+        let slot = self.transfer_slot(id)?;
+        if !slot.wait_idle(self.inner.ports.transfer_wait_timeout) {
+            return Err(ApplicationError::PreviousTransferStillRunning);
+        }
+        Ok(slot)
+    }
+
+    fn transfers(&self) -> Result<std::sync::MutexGuard<'_, Transfers>, ApplicationError> {
         self.inner
-            .transfer_locks
+            .transfers
             .lock()
             .map_err(|_| ApplicationError::LockPoisoned)
     }
 
-    /// Returns true when `flag` is still the cancellation flag of the active transfer.
-    fn owns_transfer(&self, id: &DownloadId, flag: &Arc<AtomicBool>) -> bool {
-        self.cancellations()
-            .ok()
-            .and_then(|flags| flags.get(id).map(|current| Arc::ptr_eq(current, flag)))
-            .unwrap_or(false)
+    /// Drops the slot once the download can no longer start again.
+    fn drop_transfer_slot(&self, id: &DownloadId) -> Result<(), ApplicationError> {
+        self.transfers()?.remove(id);
+        Ok(())
     }
 
     fn emit(&self, event: DomainEvent) {

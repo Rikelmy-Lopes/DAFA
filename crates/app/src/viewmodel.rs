@@ -753,6 +753,7 @@ fn error_key(error: &ApplicationError) -> &'static str {
         ApplicationError::InvalidUrl(_) => "error.invalid_url",
         ApplicationError::UnsupportedScheme(_) => "error.unsupported_scheme",
         ApplicationError::ConcurrencyLimitReached => "error.concurrency_limit",
+        ApplicationError::PreviousTransferStillRunning => "error.transfer_still_running",
         ApplicationError::Domain(_) => "error.invalid_transition",
         ApplicationError::Open(_) => "error.open",
         ApplicationError::Transport(_) => "error.transport",
