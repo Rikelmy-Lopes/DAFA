@@ -647,6 +647,7 @@ impl ViewModel {
                     }
                 }
                 Err(error) => {
+                    tracing::error!(error = %error, "command failed");
                     let key = error_key(&error);
                     self.show_toast(key, ToastKind::Error);
                 }

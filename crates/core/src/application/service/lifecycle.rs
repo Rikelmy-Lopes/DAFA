@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use url::Url;
 
-use crate::application::config::Config;
+use crate::application::config::{Config, LogLevel};
 use crate::application::errors::ApplicationError;
 use crate::application::events::DomainEvent;
 use crate::application::ports::SourceMetadata;
@@ -133,7 +133,7 @@ impl DownloadService {
         state.queue.enqueue(id.clone());
         drop(state);
         self.persist();
-        self.inner.ports.logger.info("download queued");
+        self.log_download(LogLevel::Info, &id, "queued", "download queued");
         self.emit(DomainEvent::DownloadQueued { id: id.clone() });
         self.emit(DomainEvent::QueueChanged);
         Ok(id)
@@ -259,6 +259,7 @@ impl DownloadService {
             download.stop_timing(now);
         }
         self.persist();
+        self.log_download(LogLevel::Info, id, "paused", "download paused");
         self.emit(DomainEvent::DownloadPaused { id: id.clone() });
         Ok(())
     }
@@ -298,6 +299,7 @@ impl DownloadService {
         };
         self.drop_transfer_slot(id)?;
         self.persist();
+        self.log_download(LogLevel::Info, id, "cancelled", "download cancelled");
         self.emit(DomainEvent::DownloadCancelled { id: id.clone() });
         if !was_running && !had_control {
             let destination = self.destination(id)?;

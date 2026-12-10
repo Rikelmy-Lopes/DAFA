@@ -437,6 +437,15 @@ pub(crate) mod test_support {
         fn warn(&self, _message: &str) {}
         fn error(&self, _message: &str) {}
         fn debug(&self, _message: &str) {}
+        fn download(
+            &self,
+            _level: crate::application::config::LogLevel,
+            _id: &str,
+            _url: &str,
+            _event: &str,
+            _message: &str,
+        ) {
+        }
     }
 
     #[derive(Default)]

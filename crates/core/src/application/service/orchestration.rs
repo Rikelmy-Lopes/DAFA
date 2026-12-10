@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::application::config::LogLevel;
 use crate::application::errors::ApplicationError;
 use crate::application::events::DomainEvent;
 use crate::application::ports::TransferRequest;
@@ -82,8 +83,14 @@ impl DownloadService {
     ) -> Result<(), ApplicationError> {
         self.persist();
         let event = match action {
-            PendingAction::Start => DomainEvent::DownloadStarted { id: id.clone() },
-            PendingAction::Resume => DomainEvent::DownloadResumed { id: id.clone() },
+            PendingAction::Start => {
+                self.log_download(LogLevel::Info, id, "started", "download started");
+                DomainEvent::DownloadStarted { id: id.clone() }
+            }
+            PendingAction::Resume => {
+                self.log_download(LogLevel::Info, id, "resumed", "download resumed");
+                DomainEvent::DownloadResumed { id: id.clone() }
+            }
         };
         self.emit(event);
         self.run_transfer(id, control, slot)
@@ -281,7 +288,7 @@ impl DownloadService {
         }
         self.drop_transfer_slot(id)?;
         self.persist();
-        self.inner.ports.logger.info("download completed");
+        self.log_download(LogLevel::Info, id, "completed", "download completed");
         self.emit(DomainEvent::DownloadCompleted { id: id.clone() });
         self.emit(DomainEvent::QueueChanged);
         Ok(())
@@ -301,7 +308,12 @@ impl DownloadService {
             download.fail(message.clone())?;
         }
         self.persist();
-        self.inner.ports.logger.error("download failed");
+        self.log_download(
+            LogLevel::Error,
+            id,
+            "failed",
+            &format!("download failed: {message}"),
+        );
         self.emit(DomainEvent::DownloadFailed {
             id: id.clone(),
             message,
@@ -324,12 +336,23 @@ impl DownloadService {
             return Ok(());
         }
         download.record_progress(downloaded, total)?;
+        let url = download.url().to_owned();
         drop(state);
         self.emit(DomainEvent::DownloadProgress {
             id: id.clone(),
             downloaded,
             total,
         });
+        let total_label = total
+            .map(|bytes| bytes.to_string())
+            .unwrap_or_else(|| "unknown".to_owned());
+        self.inner.ports.logger.download(
+            LogLevel::Trace,
+            id.as_str(),
+            &url,
+            "progress",
+            &format!("download progress: {downloaded} of {total_label} bytes"),
+        );
         Ok(())
     }
 }

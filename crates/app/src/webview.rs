@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
-use dafa_core::{is_download_url, DiscoveredFile, FileType};
+use dafa_core::{is_download_url, redact_url, DiscoveredFile, FileType};
 use eframe::egui;
 use serde::Deserialize;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
@@ -65,6 +65,10 @@ impl BrowserWebView {
                     .map(|url| url.clone())
                     .unwrap_or_else(|poison| poison.into_inner().clone());
                 if !is_from_loaded_page(&sender, loaded.as_deref()) {
+                    tracing::warn!(
+                        sender = %redact_url(&sender),
+                        "dropped ipc from an unexpected page"
+                    );
                     return;
                 }
                 let body = request.body();
@@ -86,16 +90,23 @@ impl BrowserWebView {
             })
             .with_navigation_handler(move |url| {
                 if is_download_url(&url) {
+                    tracing::debug!(url = %redact_url(&url), "webview navigation requested a download");
                     let _ = navigation_messages.send(BrowserMessage::DownloadRequested(url));
                     return false;
                 }
                 true
             })
             .with_download_started_handler(move |url, _destination| {
+                tracing::debug!(url = %redact_url(&url), "webview download started");
                 let _ = download_messages.send(BrowserMessage::DownloadRequested(url));
                 false
             })
             .with_on_page_load_handler(move |event, url| {
+                tracing::debug!(
+                    event = load_event_name(&event),
+                    url = %redact_url(&url),
+                    "webview page load"
+                );
                 if let Some(sender_url) = recorded_sender_url(&event, &url) {
                     page_loaded_url
                         .lock()
@@ -199,6 +210,14 @@ impl BrowserWebView {
     }
 }
 
+/// Returns a stable log label for a page-load event.
+fn load_event_name(event: &PageLoadEvent) -> &'static str {
+    match event {
+        PageLoadEvent::Started => "started",
+        PageLoadEvent::Finished => "finished",
+    }
+}
+
 /// Returns the sender URL that IPC must match after a page-load event.
 ///
 /// The navigation URL is recorded when the load starts, not only when it
@@ -252,6 +271,12 @@ mod tests {
             position: PhysicalPosition::new(40, 60).into(),
             size: PhysicalSize::new(width, height).into(),
         }
+    }
+
+    #[test]
+    fn page_load_events_have_stable_log_labels() {
+        assert_eq!(load_event_name(&PageLoadEvent::Started), "started");
+        assert_eq!(load_event_name(&PageLoadEvent::Finished), "finished");
     }
 
     #[test]

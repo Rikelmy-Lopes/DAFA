@@ -148,7 +148,7 @@ On startup the list is restored in queue order. A download saved while running o
 
 ## Logging
 
-Logs go under the logs directory. The logger writes daily, applies a per-file size cap and retains a bounded number of files; the oldest are deleted. Entries include timestamp, level, event or context, a stable download ID where one exists, and a message. Record download start, progress checkpoints, pause, resume, completion, failure and cancellation, plus config and webview lifecycle problems.
+Logs go under the logs directory. The logger writes daily and retains a bounded number of files; the oldest are deleted at startup. Entries include timestamp, level, event or context, a stable download ID where one exists, and a message. Record download start, progress, pause, resume, completion, failure and cancellation, plus config and webview lifecycle problems.
 
 Never log secrets, credentials or a full URL with a query string. Log a redacted URL or the download ID instead. If a log file cannot be written, the application keeps working. Log messages are for developers and are not translated.
 

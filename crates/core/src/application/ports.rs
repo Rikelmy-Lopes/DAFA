@@ -5,7 +5,7 @@ use std::time::SystemTime;
 
 use thiserror::Error;
 
-use crate::application::config::{Config, ConfigError};
+use crate::application::config::{Config, ConfigError, LogLevel};
 use crate::domain::download::{DownloadId, DownloadSnapshot};
 
 /// Network transfer failure.
@@ -182,6 +182,8 @@ pub trait Logger: Send + Sync {
     fn error(&self, message: &str);
     /// Records flow details.
     fn debug(&self, message: &str);
+    /// Records one download lifecycle event with its stable ID and redacted URL.
+    fn download(&self, level: LogLevel, id: &str, url: &str, event: &str, message: &str);
 }
 
 /// Key lookup with English fallback.

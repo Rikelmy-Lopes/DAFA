@@ -6,7 +6,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, SystemTime};
 
-use crate::application::config::Config;
+use crate::application::config::{Config, LogLevel};
 use crate::application::errors::ApplicationError;
 use crate::application::events::DomainEvent;
 use crate::application::ports::{
@@ -154,5 +154,28 @@ impl DownloadService {
     /// Returns the current time from the injected clock.
     pub fn now(&self) -> SystemTime {
         self.inner.ports.clock.now()
+    }
+
+    /// Records a download lifecycle event with its stable ID and redacted URL.
+    pub(super) fn log_download(
+        &self,
+        level: LogLevel,
+        id: &DownloadId,
+        event: &str,
+        message: &str,
+    ) {
+        let url = self.download_url(id).unwrap_or_default();
+        self.inner
+            .ports
+            .logger
+            .download(level, id.as_str(), &url, event, message);
+    }
+
+    fn download_url(&self, id: &DownloadId) -> Option<String> {
+        let state = self.state().ok()?;
+        state
+            .downloads
+            .get(id)
+            .map(|download| download.url().to_owned())
     }
 }

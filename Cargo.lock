@@ -945,6 +945,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "tracing",
  "wry",
 ]
 

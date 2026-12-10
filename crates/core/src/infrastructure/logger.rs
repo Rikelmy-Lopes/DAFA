@@ -67,6 +67,29 @@ impl Logger for TracingLogger {
     fn debug(&self, message: &str) {
         tracing::debug!("{message}");
     }
+
+    fn download(&self, level: LogLevel, id: &str, url: &str, event: &str, message: &str) {
+        let url = redact_url(url);
+        match level {
+            LogLevel::Error => tracing::error!(download_id = id, url = %url, event, "{message}"),
+            LogLevel::Warn => tracing::warn!(download_id = id, url = %url, event, "{message}"),
+            LogLevel::Info => tracing::info!(download_id = id, url = %url, event, "{message}"),
+            LogLevel::Debug => tracing::debug!(download_id = id, url = %url, event, "{message}"),
+            LogLevel::Trace => tracing::trace!(download_id = id, url = %url, event, "{message}"),
+        }
+    }
+}
+
+/// Removes credentials, query and fragment so a URL is safe to log.
+pub fn redact_url(url: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(url) else {
+        return url.split(['?', '#']).next().unwrap_or(url).to_owned();
+    };
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.to_string()
 }
 
 /// Installs the global subscriber and returns the guard that flushes it.
@@ -162,6 +185,21 @@ mod tests {
 
         let remaining = fs::read_dir(directory.path()).expect("read").count();
         assert_eq!(remaining, 2);
+    }
+
+    #[test]
+    fn redact_url_removes_credentials_query_and_fragment() {
+        let redacted = redact_url("https://user:secret@example.test/a.bin?token=abc#part");
+
+        assert_eq!(redacted, "https://example.test/a.bin");
+    }
+
+    #[test]
+    fn redact_url_keeps_a_plain_url() {
+        assert_eq!(
+            redact_url("https://example.test/a.bin"),
+            "https://example.test/a.bin"
+        );
     }
 
     #[test]

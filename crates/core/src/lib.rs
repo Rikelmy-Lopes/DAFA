@@ -44,7 +44,7 @@ pub use domain::errors::DomainError;
 pub use infrastructure::catalog::{Catalog, CatalogError};
 pub use infrastructure::config_repository::JsonConfigRepository;
 pub use infrastructure::download_repository::JsonDownloadRepository;
-pub use infrastructure::logger::{init_logging, LogError, LogGuard, TracingLogger};
+pub use infrastructure::logger::{init_logging, redact_url, LogError, LogGuard, TracingLogger};
 pub use infrastructure::paths::{AppPaths, PathsError};
 pub use infrastructure::storage::FsStorage;
 pub use infrastructure::system::{SystemClock, UuidIdGenerator};
