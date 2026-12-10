@@ -59,6 +59,8 @@ pub enum BrowserMessage {
 /// Actions available on one download.
 #[derive(Debug, Clone)]
 pub enum DownloadAction {
+    // Reachable through the command layer; not exposed in the row overflow menu.
+    #[allow(dead_code)]
     Start(DownloadId),
     Pause(DownloadId),
     Resume(DownloadId),
@@ -143,6 +145,7 @@ pub struct ViewModel {
     toast: Option<Toast>,
     webview_failed: bool,
     webview_loading: bool,
+    open_menu: Option<DownloadId>,
     context: egui::Context,
 }
 
@@ -194,6 +197,7 @@ impl ViewModel {
             toast: None,
             webview_failed: false,
             webview_loading: false,
+            open_menu: None,
             context,
         }
     }
@@ -595,6 +599,21 @@ impl ViewModel {
     /// Dismisses the pending confirmation.
     pub fn dismiss_confirmation(&mut self) {
         self.confirmation = None;
+    }
+
+    /// Returns the id of the download whose action menu is open, if any.
+    pub fn download_menu_open(&self) -> Option<DownloadId> {
+        self.open_menu.clone()
+    }
+
+    /// Opens the action menu for one download.
+    pub fn open_download_menu(&mut self, id: DownloadId) {
+        self.open_menu = Some(id);
+    }
+
+    /// Closes the download action menu.
+    pub fn close_download_menu(&mut self) {
+        self.open_menu = None;
     }
 
     /// Saves the edited configuration.

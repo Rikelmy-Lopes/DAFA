@@ -103,3 +103,118 @@ fn paint_reload(painter: &egui::Painter, center: egui::Pos2, theme: &Theme, stro
     painter.line_segment([tip, point + normal * head], stroke);
     painter.line_segment([tip, point - normal * head], stroke);
 }
+
+/// Icon shown in a download overflow menu, painted with the theme painter.
+#[derive(Debug, Clone, Copy)]
+pub enum RowIcon {
+    Play,
+    Pause,
+    Cancel,
+    Remove,
+}
+
+/// Size of an overflow-menu icon button.
+pub fn icon_button_size(theme: &Theme) -> f32 {
+    theme.spacing.lg
+}
+
+/// Square icon button with a painted glyph and a catalog tooltip.
+pub fn icon_button(
+    ui: &mut egui::Ui,
+    icon: RowIcon,
+    tooltip: &str,
+    theme: &Theme,
+) -> egui::Response {
+    let side = icon_button_size(theme);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::click());
+    let visuals = ui.style().interact(&response);
+    let corner = egui::CornerRadius::same(theme.shape.corner);
+    ui.painter().rect(
+        rect,
+        corner,
+        visuals.bg_fill,
+        visuals.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    let stroke = egui::Stroke::new(
+        theme.shape.border * theme.metrics.glyphs.stroke_scale,
+        visuals.fg_stroke.color,
+    );
+    paint_row_icon(ui.painter(), rect.center(), stroke, icon, side * 0.35);
+    response.on_hover_text(tooltip)
+}
+
+fn paint_row_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    stroke: egui::Stroke,
+    icon: RowIcon,
+    r: f32,
+) {
+    match icon {
+        RowIcon::Play => {
+            let pts = [
+                center + egui::vec2(-r * 0.35, -r),
+                center + egui::vec2(-r * 0.35, r),
+                center + egui::vec2(r, 0.0),
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                pts.to_vec(),
+                stroke.color,
+                stroke,
+            ));
+        }
+        RowIcon::Pause => {
+            let bar_w = r * 0.28;
+            let bar_h = r * 1.5;
+            let gap = r * 0.5;
+            for offset in [-gap, gap] {
+                let rect = egui::Rect::from_center_size(
+                    center + egui::vec2(offset, 0.0),
+                    egui::vec2(bar_w, bar_h),
+                );
+                painter.rect_filled(rect, egui::CornerRadius::same(0), stroke.color);
+            }
+        }
+        RowIcon::Cancel => {
+            let d = r * 1.25;
+            painter.line_segment(
+                [center + egui::vec2(-d, -d), center + egui::vec2(d, d)],
+                stroke,
+            );
+            painter.line_segment(
+                [center + egui::vec2(-d, d), center + egui::vec2(d, -d)],
+                stroke,
+            );
+        }
+        RowIcon::Remove => paint_trash(painter, center, stroke, r),
+    }
+}
+
+fn paint_trash(painter: &egui::Painter, center: egui::Pos2, stroke: egui::Stroke, r: f32) {
+    let color = stroke.color;
+    let width = r * 1.3;
+    let height = r * 1.5;
+    let left = center.x - width / 2.0;
+    let right = center.x + width / 2.0;
+    let top = center.y - height / 2.0;
+    let bottom = center.y + height / 2.0;
+    let taper = width * 0.22;
+    let body = [
+        egui::pos2(left + taper, top),
+        egui::pos2(right - taper, top),
+        egui::pos2(right, bottom),
+        egui::pos2(left, bottom),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        body.to_vec(),
+        Color32::TRANSPARENT,
+        stroke,
+    ));
+    let lid_h = r * 0.28;
+    let lid = egui::Rect::from_center_size(
+        egui::pos2(center.x, top + lid_h / 2.0),
+        egui::vec2(width * 1.15, lid_h),
+    );
+    painter.rect_filled(lid, egui::CornerRadius::same(0), color);
+}
