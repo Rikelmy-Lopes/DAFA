@@ -134,11 +134,14 @@ Initial config schema:
 | `max_concurrent_downloads` | positive integer | `2` | Global download limit |
 | `segment_count` | positive integer | `4` | Segments per download |
 | `webview_enabled` | boolean | `true` | Embedded browser visibility |
+| `download_speed_limit` | non-negative integer (0 = `MAX`/unlimited) | `0` | Global shared bandwidth cap; one of the fixed preset steps |
 | `log_level` | `error` \| `warn` \| `info` \| `debug` \| `trace` | `info` | Minimum log level |
 
 The config adapter owns defaults, validation and migration. A missing file is created with defaults. A malformed file falls back to defaults, logs a warning and informs the user. An invalid known field falls back to that field's default; unknown fields are ignored. Unsupported versions are logged and fall back to defaults. Saves are atomic: write a temporary file in the same directory, flush it, then rename it into place. The initial log level is read from configuration before the logger starts; later changes update the running logger.
 
 The transport may reduce `segment_count` when the server does not support ranges. Effective concurrency is the smaller of the configured download limit and available segment workers.
+
+The global speed cap is a shared token bucket, not a per-transfer throttle. Every active transfer registers with the bandwidth coordinator and receives an equal share of the configured cap; the share is recomputed whenever a transfer starts, pauses, finishes or is cancelled, so a freed slot immediately raises the remaining downloads' shares. Queued and paused transfers hold no share. The settings slider previews the new cap on running transfers and persists it only when the user saves.
 
 ## Download list persistence
 

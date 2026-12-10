@@ -100,6 +100,10 @@ fn config_from_value(value: &Value) -> Config {
         .get("log_level")
         .and_then(|level| serde_json::from_value::<LogLevel>(level.clone()).ok())
         .unwrap_or(defaults.log_level);
+    let download_speed_limit = value
+        .get("download_speed_limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(defaults.download_speed_limit);
 
     Config {
         locale,
@@ -107,8 +111,10 @@ fn config_from_value(value: &Value) -> Config {
         max_concurrent_downloads,
         segment_count,
         webview_enabled,
+        download_speed_limit,
         log_level,
     }
+    .sanitized()
 }
 
 fn positive_integer(value: Option<&Value>) -> Option<usize> {
@@ -148,6 +154,7 @@ mod tests {
             max_concurrent_downloads: 5,
             segment_count: 8,
             webview_enabled: false,
+            download_speed_limit: 1024 * 1024,
             log_level: LogLevel::Debug,
         };
 
@@ -172,6 +179,44 @@ mod tests {
         assert_eq!(config.theme, ThemePreference::System);
         assert_eq!(config.max_concurrent_downloads, 2);
         assert_eq!(config.segment_count, 6);
+    }
+
+    #[test]
+    fn missing_speed_limit_defaults_to_unlimited() {
+        let (_directory, repository) = repository();
+        fs::write(
+            repository.file_path(),
+            r#"{"locale":"en","theme":"dark","max_concurrent_downloads":3,"segment_count":6,"webview_enabled":false,"log_level":"debug"}"#,
+        )
+        .expect("write");
+
+        let config = repository.load().expect("load");
+
+        assert_eq!(config.download_speed_limit, 0);
+    }
+
+    #[test]
+    fn non_preset_speed_limit_snaps_to_nearest_preset() {
+        let (_directory, repository) = repository();
+        fs::write(repository.file_path(), r#"{"download_speed_limit":12345}"#).expect("write");
+
+        let config = repository.load().expect("load");
+
+        assert_eq!(config.download_speed_limit, 128 * 1024);
+    }
+
+    #[test]
+    fn preset_speed_limit_loads() {
+        let (_directory, repository) = repository();
+        fs::write(
+            repository.file_path(),
+            r#"{"download_speed_limit":104857600}"#,
+        )
+        .expect("write");
+
+        let config = repository.load().expect("load");
+
+        assert_eq!(config.download_speed_limit, 100 * 1024 * 1024);
     }
 
     #[test]

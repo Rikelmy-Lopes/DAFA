@@ -64,6 +64,45 @@ mod tests {
     }
 
     #[test]
+    fn saves_the_speed_limit_and_applies_it_to_running_transfers() {
+        let gate = Arc::new(Gate::default());
+        let test = fixture_with(Arc::new(GateTransport(gate.clone())), Config::default());
+        let id = test
+            .service
+            .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
+            .expect("queued");
+        let context = test.context();
+        let worker = thread::spawn(move || StartDownload::new(id).execute(&context));
+        gate.wait_entered(1);
+
+        let config = Config {
+            download_speed_limit: 2 * 1024 * 1024,
+            ..test.config.clone()
+        };
+        SaveSettings::new(config)
+            .execute(&test.context())
+            .expect("save");
+
+        assert_eq!(
+            test.settings
+                .current()
+                .expect("settings")
+                .download_speed_limit,
+            2 * 1024 * 1024
+        );
+        assert_eq!(
+            test.service
+                .config()
+                .expect("service config")
+                .download_speed_limit,
+            2 * 1024 * 1024
+        );
+
+        gate.release();
+        worker.join().expect("join worker").expect("start");
+    }
+
+    #[test]
     fn saves_settings_while_a_transfer_is_running() {
         let gate = Arc::new(Gate::default());
         let test = fixture_with(Arc::new(GateTransport(gate.clone())), Config::default());

@@ -1,6 +1,7 @@
 //! Ports required by the application and implemented by infrastructure.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use thiserror::Error;
@@ -85,7 +86,7 @@ pub trait DownloadTransport: Send + Sync {
 }
 
 /// Everything a transport needs to perform one transfer.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TransferRequest {
     /// Source URL.
     pub url: String,
@@ -93,6 +94,40 @@ pub struct TransferRequest {
     pub destination: std::path::PathBuf,
     /// Maximum number of segments to request.
     pub segment_count: usize,
+    /// Stable identifier used for bandwidth accounting.
+    pub download_id: DownloadId,
+    /// Shared bandwidth budget every active transfer registers with.
+    pub bandwidth: Arc<dyn BandwidthLimiter>,
+}
+
+impl std::fmt::Debug for TransferRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TransferRequest")
+            .field("url", &self.url)
+            .field("destination", &self.destination)
+            .field("segment_count", &self.segment_count)
+            .field("download_id", &self.download_id)
+            .finish()
+    }
+}
+
+/// Shared bandwidth budget for every active transfer.
+pub trait BandwidthLimiter: Send + Sync {
+    /// Registers a transfer so it participates in bandwidth sharing.
+    fn begin(&self, download: &DownloadId);
+
+    /// Stops sharing bandwidth for a transfer.
+    fn end(&self, download: &DownloadId);
+
+    /// Returns the current per-download share in bytes per second, zero for unlimited.
+    fn share(&self, download: &DownloadId) -> u64;
+
+    /// Blocks until `bytes` may be written, or returns false when cancelled.
+    fn acquire(&self, download: &DownloadId, bytes: u64, cancelled: &dyn Fn() -> bool) -> bool;
+
+    /// Replaces the global cap; zero means unlimited.
+    fn set_limit(&self, bytes_per_second: u64);
 }
 
 /// Summary of a completed transfer.

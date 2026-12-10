@@ -11,7 +11,8 @@ use crate::application::config::{Config, LogLevel};
 use crate::application::errors::ApplicationError;
 use crate::application::events::DomainEvent;
 use crate::application::ports::{
-    Clock, DownloadRepository, DownloadStorage, DownloadTransport, IdGenerator, Logger,
+    BandwidthLimiter, Clock, DownloadRepository, DownloadStorage, DownloadTransport, IdGenerator,
+    Logger,
 };
 use crate::domain::download::{Download, DownloadId};
 use crate::domain::queue::Queue;
@@ -65,6 +66,7 @@ pub(super) struct ServiceState {
 pub(super) struct Inner {
     pub(super) ports: ServicePorts,
     pub(super) config: RwLock<Config>,
+    pub(super) bandwidth: Arc<dyn BandwidthLimiter>,
     pub(super) state: Mutex<ServiceState>,
     pub(super) controls: Mutex<BTreeMap<DownloadId, Arc<TransferControl>>>,
     // One transfer may keep writing to the partial file after it is cancelled.

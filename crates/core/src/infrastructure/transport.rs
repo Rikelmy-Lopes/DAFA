@@ -13,9 +13,10 @@ use percent_encoding::percent_decode_str;
 
 use crate::application::media::{content_type_extension, sniff_image_extension};
 use crate::application::ports::{
-    DownloadStorage, DownloadTransport, SourceMetadata, TransferOutcome, TransferRequest,
-    TransportError,
+    BandwidthLimiter, DownloadStorage, DownloadTransport, SourceMetadata, TransferOutcome,
+    TransferRequest, TransportError,
 };
+use crate::domain::download::DownloadId;
 
 const CHUNK_SIZE: usize = 256 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
@@ -147,6 +148,9 @@ impl DownloadTransport for HttpTransport {
             .open_writer(&request.destination)
             .map_err(transport_storage)?;
         let mut throttle = ProgressThrottle::new(PROGRESS_INTERVAL);
+        request.bandwidth.begin(&request.download_id);
+        let _bandwidth =
+            BandwidthGuard::new(request.bandwidth.clone(), request.download_id.clone());
         loop {
             if cancelled() {
                 return Err(TransportError::Cancelled);
@@ -160,8 +164,24 @@ impl DownloadTransport for HttpTransport {
             if extension.is_none() {
                 extension = sniff_image_extension(&buffer[..read]).map(str::to_owned);
             }
-            writer.append(&buffer[..read]).map_err(transport_storage)?;
-            offset += read as u64;
+            let mut written = 0;
+            while written < read {
+                let slice = transfer_slice(
+                    request.bandwidth.share(&request.download_id),
+                    read - written,
+                );
+                if !request
+                    .bandwidth
+                    .acquire(&request.download_id, slice as u64, cancelled)
+                {
+                    return Err(TransportError::Cancelled);
+                }
+                writer
+                    .append(&buffer[written..written + slice])
+                    .map_err(transport_storage)?;
+                written += slice;
+                offset += slice as u64;
+            }
             if throttle.ready(Instant::now()) {
                 on_progress(offset, total);
             }
@@ -181,6 +201,33 @@ impl DownloadTransport for HttpTransport {
             Err(TransportError::HttpStatus(status.as_u16()))
         }
     }
+}
+
+/// Ends bandwidth sharing when the transfer finishes, fails or is cancelled.
+struct BandwidthGuard {
+    limiter: Arc<dyn BandwidthLimiter>,
+    download: DownloadId,
+}
+
+impl BandwidthGuard {
+    fn new(limiter: Arc<dyn BandwidthLimiter>, download: DownloadId) -> Self {
+        Self { limiter, download }
+    }
+}
+
+impl Drop for BandwidthGuard {
+    fn drop(&mut self) {
+        self.limiter.end(&self.download);
+    }
+}
+
+/// Caps one write slice so a slow share cannot hold a whole buffer read.
+fn transfer_slice(share: u64, remaining: usize) -> usize {
+    const MAX_SLICE: usize = 16 * 1024;
+    if share == 0 {
+        return remaining.min(MAX_SLICE);
+    }
+    remaining.min(MAX_SLICE).min(share as usize).max(1)
 }
 
 fn transport_storage(error: crate::application::ports::StorageError) -> TransportError {

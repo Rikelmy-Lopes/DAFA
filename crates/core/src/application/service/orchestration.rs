@@ -182,6 +182,8 @@ impl DownloadService {
                 url: download.url().to_owned(),
                 destination: download.destination().to_path_buf(),
                 segment_count,
+                download_id: id.clone(),
+                bandwidth: Arc::clone(&self.inner.bandwidth),
             }
         };
         let cancellation = control.clone();

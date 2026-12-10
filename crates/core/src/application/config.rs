@@ -3,6 +3,10 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::application::rate_limiter::{
+    nearest_speed_preset_index, speed_preset_index, SPEED_PRESETS,
+};
+
 /// Colour theme preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -44,6 +48,10 @@ pub struct Config {
     pub segment_count: usize,
     /// Whether the embedded browser is visible.
     pub webview_enabled: bool,
+    /// Global download cap in bytes per second; zero means unlimited.
+    /// The value is one of `SPEED_PRESETS` in a valid configuration.
+    #[serde(default)]
+    pub download_speed_limit: u64,
     /// Minimum log level.
     pub log_level: LogLevel,
 }
@@ -56,6 +64,7 @@ impl Default for Config {
             max_concurrent_downloads: 2,
             segment_count: 4,
             webview_enabled: true,
+            download_speed_limit: 0,
             log_level: LogLevel::Info,
         }
     }
@@ -86,6 +95,11 @@ impl Config {
         }
         if self.segment_count == 0 {
             self.segment_count = Self::default().segment_count;
+        }
+        if self.download_speed_limit != 0 && speed_preset_index(self.download_speed_limit).is_none()
+        {
+            self.download_speed_limit =
+                SPEED_PRESETS[nearest_speed_preset_index(self.download_speed_limit)];
         }
         self
     }
@@ -118,6 +132,19 @@ mod tests {
     #[test]
     fn defaults_are_valid() {
         assert!(Config::default().validate().is_ok());
+        assert_eq!(Config::default().download_speed_limit, 0);
+    }
+
+    #[test]
+    fn unknown_speed_limit_snaps_to_nearest_preset() {
+        let config = Config {
+            download_speed_limit: 12345,
+            ..Config::default()
+        };
+
+        let sanitized = config.sanitized();
+
+        assert_eq!(sanitized.download_speed_limit, 128 * 1024);
     }
 
     #[test]

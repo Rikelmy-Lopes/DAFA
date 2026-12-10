@@ -6,11 +6,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use dafa_core::{
-    normalize_url, propose_files, suggest_file_name, ApplicationError, CancelDownload, Command,
-    CommandDispatcher, Config, DiscoveredFile, DomainEvent, Download, DownloadId, DownloadService,
-    FileLink, FileType, OpenDownload, PauseDownload, QueueAndStartDownload, QueueDownload,
-    RemoveDownload, ResumeDownload, RetryDownload, SaveSettings, ScanFilter, SourceMetadata,
-    StartDownload, TranslationProvider,
+    normalize_url, propose_files, suggest_file_name, ApplicationError, ApplyDownloadSpeed,
+    CancelDownload, Command, CommandDispatcher, Config, DiscoveredFile, DomainEvent, Download,
+    DownloadId, DownloadService, FileLink, FileType, OpenDownload, PauseDownload,
+    QueueAndStartDownload, QueueDownload, RemoveDownload, ResumeDownload, RetryDownload,
+    SaveSettings, ScanFilter, SourceMetadata, StartDownload, TranslationProvider, SPEED_PRESETS,
 };
 use eframe::egui;
 
@@ -234,6 +234,11 @@ impl ViewModel {
     /// Returns the current time from the service clock.
     pub fn now(&self) -> SystemTime {
         self.service.now()
+    }
+
+    /// Returns the configuration being edited.
+    pub fn draft_config(&self) -> &Config {
+        &self.draft_config
     }
 
     /// Returns the configuration being edited.
@@ -635,9 +640,28 @@ impl ViewModel {
         );
     }
 
-    /// Resets the draft to the applied configuration.
+    /// Applies a speed-limit preset to the draft and to running transfers now.
+    pub fn set_draft_speed_limit(&mut self, preset: usize) {
+        let Some(&bytes_per_second) = SPEED_PRESETS.get(preset) else {
+            return;
+        };
+        self.draft_config.download_speed_limit = bytes_per_second;
+        self.dispatch(
+            Box::new(ApplyDownloadSpeed::new(bytes_per_second)),
+            None,
+            None,
+        );
+    }
+
+    /// Resets the draft to the applied configuration and reverts an unsaved
+    /// speed preview so the running transfers match the saved configuration.
     pub fn reset_draft(&mut self) {
+        let preview = self.draft_config.download_speed_limit;
         self.draft_config = self.current_config.clone();
+        if preview != self.current_config.download_speed_limit {
+            let saved = self.current_config.download_speed_limit;
+            self.dispatch(Box::new(ApplyDownloadSpeed::new(saved)), None, None);
+        }
     }
 
     /// Stops transfers and persists state before the process exits.

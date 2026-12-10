@@ -1,5 +1,6 @@
 //! Commands, their dispatcher and the shared execution context.
 
+pub mod apply_download_speed;
 pub mod cancel_download;
 pub mod open_download;
 pub mod pause_download;

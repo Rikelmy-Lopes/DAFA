@@ -13,7 +13,7 @@ Interface principles for the egui front end. Every screen in the app crate follo
 
 - **Downloads** — the queue, each download's state, the actions available on it and manual entry. Active on startup.
 - **Browser** — icon navigation controls, a URL field that fills the toolbar, and link capture for the download queue.
-- **Settings** — user preferences, with save as the only primary action.
+- **Settings** — user preferences, with save as the only primary action. The download speed limit is a discrete slider over fixed presets from `128 KB/s` to `100 MB/s` plus `MAX` (unlimited), defaults to `MAX`, and caps all active downloads as one shared total; changes preview on running transfers immediately, and Save persists them.
 
 The top tabs follow Downloads → Browser → Settings.
 

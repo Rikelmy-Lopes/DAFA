@@ -11,7 +11,8 @@ use url::Url;
 use crate::application::config::{Config, LogLevel};
 use crate::application::errors::ApplicationError;
 use crate::application::events::DomainEvent;
-use crate::application::ports::SourceMetadata;
+use crate::application::ports::{BandwidthLimiter, SourceMetadata};
+use crate::application::rate_limiter::BandwidthCoordinator;
 use crate::domain::download::{Download, DownloadId, DownloadState};
 use crate::domain::queue::Queue;
 
@@ -54,9 +55,14 @@ impl DownloadService {
                 .logger
                 .warn(&format!("could not load the download list: {error}")),
         }
+        let bandwidth: Arc<dyn BandwidthLimiter> = Arc::new(BandwidthCoordinator::new(
+            config.download_speed_limit,
+            Arc::clone(&ports.clock),
+        ));
         let inner = Inner {
             ports,
             config: RwLock::new(config),
+            bandwidth,
             state: Mutex::new(state),
             controls: Mutex::new(BTreeMap::new()),
             transfers: Mutex::new(BTreeMap::new()),
@@ -97,11 +103,21 @@ impl DownloadService {
         }
         // Release the configuration lock before taking state. A transfer reads
         // the configuration before locking state, so the two locks never nest.
+        self.inner.bandwidth.set_limit(config.download_speed_limit);
         let mut state = self.state()?;
         state
             .queue
             .set_max_concurrent(config.max_concurrent_downloads)?;
         Ok(())
+    }
+
+    /// Applies a global download speed cap to running transfers without
+    /// persisting it. The settings UI previews a slider change with this and
+    /// keeps it only when the user saves.
+    pub fn apply_speed_limit(&self, bytes_per_second: u64) -> Result<(), ApplicationError> {
+        let mut config = self.config()?.clone();
+        config.download_speed_limit = bytes_per_second;
+        self.apply_config(&config)
     }
 
     /// Adds a URL to the queue after validating the scheme.

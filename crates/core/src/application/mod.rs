@@ -9,6 +9,7 @@ pub mod formatting;
 pub mod media;
 pub mod naming;
 pub mod ports;
+pub mod rate_limiter;
 pub mod scan;
 pub mod service;
 pub mod settings;

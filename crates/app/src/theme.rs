@@ -93,6 +93,8 @@ pub struct Metrics {
     pub glyphs: Glyphs,
     /// Height cap of the scan-results list.
     pub scan_list_max_height: f32,
+    /// Width of the speed-limit slider.
+    pub speed_limit_slider_width: f32,
     /// Characters kept when a scan result URL is shortened.
     pub url_display_chars: usize,
 }
@@ -184,6 +186,7 @@ impl Theme {
                     reload_angle: -std::f32::consts::FRAC_PI_4,
                 },
                 scan_list_max_height: 360.0,
+                speed_limit_slider_width: 160.0,
                 url_display_chars: 48,
             },
             dark,

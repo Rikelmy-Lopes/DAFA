@@ -1,15 +1,37 @@
 //! Settings screen: preferences with save as the only primary action.
 
-use dafa_core::{LogLevel, ThemePreference};
+use dafa_core::{nearest_speed_preset_index, speed_preset_index, LogLevel, ThemePreference};
 use eframe::egui::{self, RichText};
 
 use crate::theme::Theme;
 use crate::ui::common::primary_button;
 use crate::viewmodel::ViewModel;
 
+/// Catalog keys for the fixed speed-limit steps, lowest first.
+const SPEED_LIMIT_KEYS: [&str; 15] = [
+    "settings.speed_limit.preset_128_kib",
+    "settings.speed_limit.preset_256_kib",
+    "settings.speed_limit.preset_512_kib",
+    "settings.speed_limit.preset_1_mib",
+    "settings.speed_limit.preset_2_mib",
+    "settings.speed_limit.preset_3_mib",
+    "settings.speed_limit.preset_4_mib",
+    "settings.speed_limit.preset_5_mib",
+    "settings.speed_limit.preset_10_mib",
+    "settings.speed_limit.preset_20_mib",
+    "settings.speed_limit.preset_25_mib",
+    "settings.speed_limit.preset_50_mib",
+    "settings.speed_limit.preset_75_mib",
+    "settings.speed_limit.preset_100_mib",
+    "settings.speed_limit.preset_unlimited",
+];
+
 /// Renders the settings form.
 pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
     ui.add_space(theme.spacing.md);
+
+    speed_limit_row(ui, view_model, theme);
+    ui.add_space(theme.spacing.lg);
 
     let language = view_model.t("settings.language");
     let english = view_model.t("settings.language.english");
@@ -100,6 +122,34 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
 
     ui.add_space(theme.spacing.md);
     ui.label(RichText::new(view_model.t("settings.webview_hint")).color(theme.palette.muted));
+}
+
+/// Renders the global speed limit and previews the change in running transfers.
+fn speed_limit_row(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
+    let label = view_model.t("settings.download_speed");
+    let hint = view_model.t("settings.download_speed_hint");
+    let presets: Vec<String> = SPEED_LIMIT_KEYS
+        .iter()
+        .map(|key| view_model.t(key))
+        .collect();
+    let draft = view_model.draft_config();
+    let mut index = speed_preset_index(draft.download_speed_limit)
+        .unwrap_or_else(|| nearest_speed_preset_index(draft.download_speed_limit))
+        as i32;
+    let maximum = presets.len() as i32 - 1;
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).strong());
+        let previous_width = ui.spacing().slider_width;
+        ui.spacing_mut().slider_width = theme.metrics.speed_limit_slider_width;
+        let response = ui.add(egui::Slider::new(&mut index, 0..=maximum).show_value(false));
+        ui.spacing_mut().slider_width = previous_width;
+        if response.changed() {
+            view_model.set_draft_speed_limit(index as usize);
+        }
+        ui.label(RichText::new(presets[index as usize].clone()).strong());
+    });
+    ui.label(RichText::new(hint).color(theme.palette.muted));
 }
 
 fn log_level_label<'a>(level: LogLevel, options: &[(LogLevel, &'a String); 5]) -> &'a str {
