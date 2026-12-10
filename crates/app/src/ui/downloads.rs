@@ -216,6 +216,7 @@ fn show_actions(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme, do
 fn row_buttons(state: DownloadState, id: &DownloadId) -> Vec<RowButton> {
     match state {
         DownloadState::Queued => vec![
+            RowButton::Command("downloads.action.start", DownloadAction::Start(id.clone())),
             RowButton::Command("downloads.action.pause", DownloadAction::Pause(id.clone())),
             RowButton::Command(
                 "downloads.action.cancel",
@@ -304,5 +305,23 @@ fn show_confirmation(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Them
 
     if !open {
         view_model.dismiss_confirmation();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_row_offers_start() {
+        let id = DownloadId::new("queued").expect("valid id");
+
+        let buttons = row_buttons(DownloadState::Queued, &id);
+
+        assert!(buttons.iter().any(|button| matches!(
+            button,
+            RowButton::Command("downloads.action.start", DownloadAction::Start(found))
+                if found == &id
+        )));
     }
 }

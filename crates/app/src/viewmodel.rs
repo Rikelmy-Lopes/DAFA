@@ -10,7 +10,7 @@ use dafa_core::{
     CommandDispatcher, Config, DiscoveredFile, DomainEvent, Download, DownloadId, DownloadService,
     FileLink, FileType, OpenDownload, PauseDownload, QueueAndStartDownload, QueueDownload,
     RemoveDownload, ResumeDownload, RetryDownload, SaveSettings, ScanFilter, SourceMetadata,
-    TranslationProvider,
+    StartDownload, TranslationProvider,
 };
 use eframe::egui;
 
@@ -59,6 +59,7 @@ pub enum BrowserMessage {
 /// Actions available on one download.
 #[derive(Debug, Clone)]
 pub enum DownloadAction {
+    Start(DownloadId),
     Pause(DownloadId),
     Resume(DownloadId),
     Cancel(DownloadId),
@@ -707,6 +708,7 @@ impl ViewModel {
 
     fn perform_action(&mut self, action: DownloadAction) {
         let command: Box<dyn Command> = match action {
+            DownloadAction::Start(id) => Box::new(StartDownload::new(id)),
             DownloadAction::Pause(id) => Box::new(PauseDownload::new(id)),
             DownloadAction::Resume(id) => Box::new(ResumeDownload::new(id)),
             DownloadAction::Cancel(id) => Box::new(CancelDownload::new(id)),
