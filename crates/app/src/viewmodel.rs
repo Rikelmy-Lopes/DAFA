@@ -158,7 +158,7 @@ impl ViewModel {
     ) -> Self {
         let (outcome_sender, outcomes) = mpsc::channel();
         let (scan_sender, scan_receiver) = mpsc::channel();
-        let downloads = service.list_downloads().unwrap_or_default();
+        let downloads = newest_first(service.list_downloads().unwrap_or_default());
         Self {
             screen: Screen::Downloads,
             service,
@@ -630,7 +630,7 @@ impl ViewModel {
         }
         if refresh {
             if let Ok(downloads) = self.service.list_downloads() {
-                self.downloads = downloads;
+                self.downloads = newest_first(downloads);
             }
         }
         let outcomes: Vec<CommandOutcome> = self.outcomes.try_iter().collect();
@@ -744,6 +744,12 @@ impl ViewModel {
     }
 }
 
+/// Returns the downloads in the order shown by the downloads tab: newest first.
+fn newest_first(mut downloads: Vec<Download>) -> Vec<Download> {
+    downloads.reverse();
+    downloads
+}
+
 fn error_key(error: &ApplicationError) -> &'static str {
     match error {
         ApplicationError::DownloadNotFound => "error.download_not_found",
@@ -766,4 +772,26 @@ pub fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "download".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn download(id: &str) -> Download {
+        Download::new(
+            DownloadId::new(id).expect("valid id"),
+            "https://example.test/a.bin",
+            PathBuf::from(format!("{id}.bin")),
+        )
+        .expect("valid download")
+    }
+
+    #[test]
+    fn newest_download_is_listed_first() {
+        let ordered = newest_first(vec![download("old"), download("new")]);
+
+        assert_eq!(ordered[0].id().as_str(), "new");
+        assert_eq!(ordered[1].id().as_str(), "old");
+    }
 }
