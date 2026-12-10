@@ -5,7 +5,7 @@
 
 pub mod application;
 pub mod domain;
-pub mod infrastructure;
+mod infrastructure;
 
 pub use application::commands::cancel_download::CancelDownload;
 pub use application::commands::open_download::OpenDownload;

@@ -10,7 +10,7 @@ The repository now contains the Rust workspace described by the design documents
 
 - Workspace manifest with `crates/core` and `crates/app`.
 - Domain download state machine, progress invariants, queue ordering and concurrency limit.
-- Command pattern: eight commands with stable IDs, a shared context and a dispatcher.
+- Command pattern: ten commands with stable IDs, a shared context and a dispatcher.
 - Download service with queueing, start, pause, resume, retry, cancel, remove, progress events and synchronous transfer execution on a background thread.
 - Typed errors at every module boundary.
 - Embedded English catalog with English fallback; `locales/en.json`.
