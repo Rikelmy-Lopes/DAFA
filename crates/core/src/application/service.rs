@@ -38,11 +38,16 @@ struct ServiceState {
     queue: Queue,
 }
 
+type TransferLocks = BTreeMap<DownloadId, Arc<Mutex<()>>>;
+
 struct Inner {
     ports: ServicePorts,
     config: RwLock<Config>,
     state: Mutex<ServiceState>,
     cancellations: Mutex<BTreeMap<DownloadId, Arc<AtomicBool>>>,
+    // One transfer may keep writing to the partial file after it is cancelled.
+    // This lock makes the next transfer wait until the previous one returns.
+    transfer_locks: Mutex<TransferLocks>,
     events: Sender<DomainEvent>,
 }
 
@@ -84,6 +89,7 @@ impl DownloadService {
                 queue,
             }),
             cancellations: Mutex::new(BTreeMap::new()),
+            transfer_locks: Mutex::new(BTreeMap::new()),
             events,
         };
         Ok(Self {
@@ -329,11 +335,16 @@ impl DownloadService {
         }
         self.inner.ports.storage.discard(&destination)?;
         self.cancellations()?.remove(id);
+        self.transfer_locks()?.remove(id);
         self.emit(DomainEvent::QueueChanged);
         Ok(())
     }
 
     fn run_transfer(&self, id: &DownloadId, flag: Arc<AtomicBool>) -> Result<(), ApplicationError> {
+        let transfer_lock = self.transfer_lock(id)?;
+        let _transfer = transfer_lock
+            .lock()
+            .map_err(|_| ApplicationError::LockPoisoned)?;
         let request = {
             let state = self.state()?;
             let download = state
@@ -362,6 +373,13 @@ impl DownloadService {
             &cancelled,
         );
 
+        // A newer transfer may already own this download (pause then resume). Only
+        // the transfer whose flag is still registered may clean up or publish; an
+        // older one must leave the partial file for its successor.
+        let owns_transfer = self.owns_transfer(id, &flag);
+        if !owns_transfer {
+            return Ok(());
+        }
         let was_cancelled = self.cancelled(id, &flag);
         let paused = self
             .state()
@@ -559,6 +577,30 @@ impl DownloadService {
             .get(id)
             .cloned()
             .ok_or(ApplicationError::DownloadNotFound)
+    }
+
+    /// Returns the single transfer lock for a download, creating it on first use.
+    fn transfer_lock(&self, id: &DownloadId) -> Result<Arc<Mutex<()>>, ApplicationError> {
+        let mut locks = self.transfer_locks()?;
+        Ok(locks
+            .entry(id.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone())
+    }
+
+    fn transfer_locks(&self) -> Result<std::sync::MutexGuard<'_, TransferLocks>, ApplicationError> {
+        self.inner
+            .transfer_locks
+            .lock()
+            .map_err(|_| ApplicationError::LockPoisoned)
+    }
+
+    /// Returns true when `flag` is still the cancellation flag of the active transfer.
+    fn owns_transfer(&self, id: &DownloadId, flag: &Arc<AtomicBool>) -> bool {
+        self.cancellations()
+            .ok()
+            .and_then(|flags| flags.get(id).map(|current| Arc::ptr_eq(current, flag)))
+            .unwrap_or(false)
     }
 
     fn emit(&self, event: DomainEvent) {
