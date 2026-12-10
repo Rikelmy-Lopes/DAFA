@@ -85,12 +85,16 @@ impl DownloadService {
     /// Applies validated configuration to live behaviour.
     pub fn apply_config(&self, config: &Config) -> Result<(), ApplicationError> {
         config.validate()?;
-        let mut current = self
-            .inner
-            .config
-            .write()
-            .map_err(|_| ApplicationError::LockPoisoned)?;
-        *current = config.clone();
+        {
+            let mut current = self
+                .inner
+                .config
+                .write()
+                .map_err(|_| ApplicationError::LockPoisoned)?;
+            *current = config.clone();
+        }
+        // Release the configuration lock before taking state. A transfer reads
+        // the configuration before locking state, so the two locks never nest.
         let mut state = self.state()?;
         state
             .queue
@@ -358,6 +362,7 @@ mod tests {
     use crate::application::commands::test_support::{fixture, fixture_with, Gate, GateTransport};
     use crate::domain::errors::DomainError;
     use std::thread;
+    use std::time::Duration;
 
     #[test]
     fn queued_download_restarts_as_paused() {
@@ -413,6 +418,67 @@ mod tests {
         assert_eq!(downloads.len(), 1);
         assert_eq!(downloads[0].id(), &id);
         assert_eq!(downloads[0].state(), DownloadState::Paused);
+    }
+
+    #[test]
+    fn apply_config_releases_the_config_lock_before_locking_state() {
+        let test = fixture();
+        let state = test.service.state().expect("state");
+
+        let service = test.service.clone();
+        let writer = thread::spawn(move || service.apply_config(&Config::default()));
+        // Let the writer reach the state lock while it still may or may not hold
+        // the configuration lock. The invariant is that it never holds both.
+        thread::sleep(Duration::from_millis(200));
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader = test.service.clone();
+        let reader_thread = thread::spawn(move || {
+            let _ = sender.send(reader.config().is_ok());
+        });
+        let observed = receiver.recv_timeout(Duration::from_secs(2));
+
+        drop(state);
+        writer.join().expect("join").expect("apply");
+        reader_thread.join().expect("join");
+
+        assert!(
+            observed.expect("configuration must stay readable while state is locked"),
+            "configuration read must not wait for the state lock"
+        );
+    }
+
+    #[test]
+    fn run_transfer_does_not_hold_the_state_lock_while_reading_config() {
+        let test = fixture();
+        let id = test
+            .service
+            .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
+            .expect("queued");
+
+        let config = test.service.inner.config.write().expect("config write");
+        let service = test.service.clone();
+        let worker_id = id.clone();
+        let worker = thread::spawn(move || service.start(&worker_id));
+        // Let the worker reach the configuration read. It must wait there
+        // without holding the state lock.
+        thread::sleep(Duration::from_millis(200));
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader = test.service.clone();
+        let reader_thread = thread::spawn(move || {
+            let _ = sender.send(reader.list_downloads().is_ok());
+        });
+        let observed = receiver.recv_timeout(Duration::from_secs(2));
+
+        drop(config);
+        worker.join().expect("join").expect("start");
+        reader_thread.join().expect("join");
+
+        assert!(
+            observed.expect("download list must stay readable while configuration is locked"),
+            "state lock must not wait for the configuration lock"
+        );
     }
 
     #[test]

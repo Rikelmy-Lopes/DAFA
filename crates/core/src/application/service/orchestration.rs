@@ -151,18 +151,20 @@ impl DownloadService {
         slot: Arc<TransferSlot>,
     ) -> Result<(), ApplicationError> {
         let _active = ActiveTransfer::new(slot);
+        // Read the configuration before locking state. `apply_config` locks the
+        // configuration before state, so holding both here would invert the order.
+        let segment_count = self
+            .inner
+            .config
+            .read()
+            .map_err(|_| ApplicationError::LockPoisoned)?
+            .segment_count;
         let request = {
             let state = self.state()?;
             let download = state
                 .downloads
                 .get(id)
                 .ok_or(ApplicationError::DownloadNotFound)?;
-            let segment_count = self
-                .inner
-                .config
-                .read()
-                .map_err(|_| ApplicationError::LockPoisoned)?
-                .segment_count;
             TransferRequest {
                 url: download.url().to_owned(),
                 destination: download.destination().to_path_buf(),
