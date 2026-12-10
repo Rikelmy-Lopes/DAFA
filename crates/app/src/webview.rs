@@ -96,13 +96,15 @@ impl BrowserWebView {
                 false
             })
             .with_on_page_load_handler(move |event, url| {
-                if matches!(event, PageLoadEvent::Started) {
-                    let _ = messages.send(BrowserMessage::LoadStarted);
-                } else if matches!(event, PageLoadEvent::Finished) {
+                if let Some(sender_url) = recorded_sender_url(&event, &url) {
                     page_loaded_url
                         .lock()
                         .unwrap_or_else(|poison| poison.into_inner())
-                        .replace(url.clone());
+                        .replace(sender_url);
+                }
+                if matches!(event, PageLoadEvent::Started) {
+                    let _ = messages.send(BrowserMessage::LoadStarted);
+                } else if matches!(event, PageLoadEvent::Finished) {
                     let _ = messages.send(BrowserMessage::Loaded(url));
                 }
             });
@@ -197,6 +199,18 @@ impl BrowserWebView {
     }
 }
 
+/// Returns the sender URL that IPC must match after a page-load event.
+///
+/// The navigation URL is recorded when the load starts, not only when it
+/// finishes. The page's `load` event can post its automatic scan before the
+/// `Finished` callback runs, so waiting for `Finished` would drop that scan for
+/// the first load and for every later navigation.
+fn recorded_sender_url(event: &PageLoadEvent, url: &str) -> Option<String> {
+    match event {
+        PageLoadEvent::Started | PageLoadEvent::Finished => Some(url.to_owned()),
+    }
+}
+
 /// Returns true when the IPC sender is the page the application last loaded.
 ///
 /// The fragment is ignored: an anchor jump keeps the same document.
@@ -278,6 +292,23 @@ mod tests {
     #[test]
     fn ipc_before_any_page_load_is_dropped() {
         assert!(!is_from_loaded_page("https://example.test/page", None));
+    }
+
+    #[test]
+    fn scan_posted_during_load_is_accepted() {
+        let recorded = recorded_sender_url(&PageLoadEvent::Started, "https://example.test/page");
+
+        assert!(is_from_loaded_page(
+            "https://example.test/page",
+            recorded.as_deref()
+        ));
+    }
+
+    #[test]
+    fn finished_load_records_the_final_url() {
+        let recorded = recorded_sender_url(&PageLoadEvent::Finished, "https://example.test/page");
+
+        assert_eq!(recorded.as_deref(), Some("https://example.test/page"));
     }
 
     #[test]
