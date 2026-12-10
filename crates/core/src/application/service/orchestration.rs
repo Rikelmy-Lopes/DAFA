@@ -1,0 +1,333 @@
+//! Transfer orchestration: claiming pending work and running one download.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::application::errors::ApplicationError;
+use crate::application::events::DomainEvent;
+use crate::application::ports::TransferRequest;
+use crate::domain::download::{DownloadId, DownloadState};
+
+use super::extension::corrected_path;
+use super::helpers::{ensure_expected_state, has_capacity};
+use super::model::{DownloadService, PendingAction};
+use super::transfer::{ActiveTransfer, StartedTransfer, StopIntent, TransferControl, TransferSlot};
+
+/// One pending download that has been taken and reserved for a transfer.
+struct ClaimedTransfer {
+    id: DownloadId,
+    action: PendingAction,
+    control: Arc<TransferControl>,
+    slot: Arc<TransferSlot>,
+}
+
+impl DownloadService {
+    /// Moves a download into the running state and reserves its transfer slot.
+    ///
+    /// Returns `None` when no capacity is free, so the caller can queue it instead.
+    pub(super) fn begin(
+        &self,
+        id: &DownloadId,
+        action: PendingAction,
+    ) -> Result<Option<StartedTransfer>, ApplicationError> {
+        {
+            let state = self.state()?;
+            let download = state
+                .downloads
+                .get(id)
+                .ok_or(ApplicationError::DownloadNotFound)?;
+            ensure_expected_state(id, download.state(), action)?;
+            if !has_capacity(&state) {
+                return Ok(None);
+            }
+        }
+        let slot = self.idle_transfer_slot(id)?;
+        let control = Arc::new(TransferControl::new());
+        let now = self.now();
+        {
+            let mut state = self.state()?;
+            if !has_capacity(&state) {
+                return Ok(None);
+            }
+            let current = state
+                .downloads
+                .get(id)
+                .ok_or(ApplicationError::DownloadNotFound)?
+                .state();
+            ensure_expected_state(id, current, action)?;
+            let download = state
+                .downloads
+                .get_mut(id)
+                .ok_or(ApplicationError::DownloadNotFound)?;
+            match action {
+                PendingAction::Start => download.start()?,
+                PendingAction::Resume => download.resume()?,
+            }
+            download.begin_timing(now);
+            // Register and activate together so pause cannot observe a running
+            // download without a cancellation flag.
+            self.controls()?.insert(id.clone(), control.clone());
+            slot.begin();
+        }
+        Ok(Some((control, slot)))
+    }
+
+    /// Publishes the start event and runs one transfer to completion.
+    pub(super) fn run_started(
+        &self,
+        id: &DownloadId,
+        action: PendingAction,
+        control: Arc<TransferControl>,
+        slot: Arc<TransferSlot>,
+    ) -> Result<(), ApplicationError> {
+        self.persist();
+        let event = match action {
+            PendingAction::Start => DomainEvent::DownloadStarted { id: id.clone() },
+            PendingAction::Resume => DomainEvent::DownloadResumed { id: id.clone() },
+        };
+        self.emit(event);
+        self.run_transfer(id, control, slot)
+    }
+
+    /// Takes the next pending download when capacity allows.
+    fn claim_next(&self) -> Result<Option<ClaimedTransfer>, ApplicationError> {
+        loop {
+            let next = {
+                let mut state = self.state()?;
+                let Some(front) = state.pending.front().cloned() else {
+                    return Ok(None);
+                };
+                if !has_capacity(&state) {
+                    return Ok(None);
+                }
+                state.pending.pop_front();
+                front
+            };
+            match self.begin(&next.id, next.action) {
+                Ok(Some((control, slot))) => {
+                    return Ok(Some(ClaimedTransfer {
+                        id: next.id,
+                        action: next.action,
+                        control,
+                        slot,
+                    }));
+                }
+                Ok(None) => {
+                    // Another transfer took the last slot after the peek.
+                    if let Ok(mut state) = self.state() {
+                        state.pending.push_front(next);
+                    }
+                    return Ok(None);
+                }
+                Err(error) => {
+                    // The download was cancelled or removed while it waited.
+                    self.inner
+                        .ports
+                        .logger
+                        .warn(&format!("skipped a queued start: {error}"));
+                }
+            }
+        }
+    }
+
+    /// Runs pending downloads until the limit is reached or the queue is empty.
+    pub(super) fn pump(&self) {
+        while let Ok(Some(claimed)) = self.claim_next() {
+            if let Err(error) =
+                self.run_started(&claimed.id, claimed.action, claimed.control, claimed.slot)
+            {
+                self.inner
+                    .ports
+                    .logger
+                    .error(&format!("could not run a queued download: {error}"));
+            }
+        }
+    }
+
+    fn run_transfer(
+        &self,
+        id: &DownloadId,
+        control: Arc<TransferControl>,
+        slot: Arc<TransferSlot>,
+    ) -> Result<(), ApplicationError> {
+        let _active = ActiveTransfer::new(slot);
+        let request = {
+            let state = self.state()?;
+            let download = state
+                .downloads
+                .get(id)
+                .ok_or(ApplicationError::DownloadNotFound)?;
+            let segment_count = self
+                .inner
+                .config
+                .read()
+                .map_err(|_| ApplicationError::LockPoisoned)?
+                .segment_count;
+            TransferRequest {
+                url: download.url().to_owned(),
+                destination: download.destination().to_path_buf(),
+                segment_count,
+            }
+        };
+        let cancellation = control.clone();
+        let cancelled = move || cancellation.stopped();
+        let result = self.inner.ports.transport.download(
+            &request,
+            &mut |downloaded, total| {
+                let _ = self.record_progress(id, downloaded, total);
+            },
+            &cancelled,
+        );
+
+        let current = self.controls()?.get(id).cloned();
+        match current {
+            Some(current) if Arc::ptr_eq(&current, &control) => {
+                self.controls()?.remove(id);
+            }
+            Some(_) => {
+                // A newer run owns the download (pause then resume): leave the
+                // partial file for it.
+                return Ok(());
+            }
+            None => {
+                // The registry entry was removed. This run still owns its bytes.
+                self.inner.ports.storage.discard(&request.destination)?;
+                return Ok(());
+            }
+        }
+
+        if control.stopped() {
+            if control.intent() == StopIntent::Discard {
+                self.inner.ports.storage.discard(&request.destination)?;
+            }
+            return Ok(());
+        }
+
+        match result {
+            Ok(outcome) => {
+                let destination =
+                    self.publish_extension(&request.destination, outcome.extension.as_deref());
+                self.finish_completed(id, &destination, outcome.downloaded, outcome.total)
+            }
+            Err(error) => self.finish_failed(id, error.to_string()),
+        }
+    }
+
+    /// Renames the published file when the detected type disagrees with its name.
+    fn publish_extension(&self, destination: &Path, extension: Option<&str>) -> PathBuf {
+        let Some(target) = corrected_path(destination, extension) else {
+            return destination.to_path_buf();
+        };
+        let reserved = match self.tracked_destinations() {
+            Ok(reserved) => reserved,
+            Err(error) => {
+                self.inner
+                    .ports
+                    .logger
+                    .warn(&format!("could not read the download list: {error}"));
+                return destination.to_path_buf();
+            }
+        };
+        let target = match self
+            .inner
+            .ports
+            .storage
+            .unique_destination(&target, &reserved)
+        {
+            Ok(target) => target,
+            Err(error) => {
+                self.inner
+                    .ports
+                    .logger
+                    .warn(&format!("could not choose a file name: {error}"));
+                return destination.to_path_buf();
+            }
+        };
+        match self.inner.ports.storage.rename(destination, &target) {
+            Ok(published) => published,
+            Err(error) => {
+                self.inner
+                    .ports
+                    .logger
+                    .warn(&format!("could not apply file extension: {error}"));
+                destination.to_path_buf()
+            }
+        }
+    }
+
+    fn finish_completed(
+        &self,
+        id: &DownloadId,
+        destination: &Path,
+        downloaded: u64,
+        total: Option<u64>,
+    ) -> Result<(), ApplicationError> {
+        let now = self.now();
+        {
+            let mut state = self.state()?;
+            let download = state
+                .downloads
+                .get_mut(id)
+                .ok_or(ApplicationError::DownloadNotFound)?;
+            if download.state() != DownloadState::Running {
+                return Ok(());
+            }
+            download.record_progress(downloaded, total)?;
+            download.stop_timing(now);
+            download.set_destination(destination.to_path_buf());
+            download.complete()?;
+        }
+        self.drop_transfer_slot(id)?;
+        self.persist();
+        self.inner.ports.logger.info("download completed");
+        self.emit(DomainEvent::DownloadCompleted { id: id.clone() });
+        self.emit(DomainEvent::QueueChanged);
+        Ok(())
+    }
+
+    fn finish_failed(&self, id: &DownloadId, message: String) -> Result<(), ApplicationError> {
+        let now = self.now();
+        {
+            let mut state = self.state()?;
+            let Some(download) = state.downloads.get_mut(id) else {
+                return Ok(());
+            };
+            if download.state() != DownloadState::Running {
+                return Ok(());
+            }
+            download.stop_timing(now);
+            download.fail(message.clone())?;
+        }
+        self.persist();
+        self.inner.ports.logger.error("download failed");
+        self.emit(DomainEvent::DownloadFailed {
+            id: id.clone(),
+            message,
+        });
+        self.emit(DomainEvent::QueueChanged);
+        Ok(())
+    }
+
+    fn record_progress(
+        &self,
+        id: &DownloadId,
+        downloaded: u64,
+        total: Option<u64>,
+    ) -> Result<(), ApplicationError> {
+        let mut state = self.state()?;
+        let Some(download) = state.downloads.get_mut(id) else {
+            return Ok(());
+        };
+        if download.state() != DownloadState::Running {
+            return Ok(());
+        }
+        download.record_progress(downloaded, total)?;
+        drop(state);
+        self.emit(DomainEvent::DownloadProgress {
+            id: id.clone(),
+            downloaded,
+            total,
+        });
+        Ok(())
+    }
+}
