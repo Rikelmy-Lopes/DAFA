@@ -104,7 +104,7 @@ pub fn show_scan_modal(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Th
         ui.label(RichText::new(empty_body).color(theme.palette.muted));
     } else {
         egui::ScrollArea::vertical()
-            .max_height(360.0)
+            .max_height(theme.metrics.scan_list_max_height)
             .show(ui, |ui| {
                 for link in &results {
                     ui.horizontal(|ui| {
@@ -113,7 +113,7 @@ pub fn show_scan_modal(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Th
                                 .color(theme.palette.muted)
                                 .small(),
                         );
-                        let short = shorten_url(&link.url, 48);
+                        let short = shorten_url(&link.url, theme.metrics.url_display_chars);
                         ui.add(
                             egui::Label::new(
                                 RichText::new(short).monospace().color(theme.palette.text),

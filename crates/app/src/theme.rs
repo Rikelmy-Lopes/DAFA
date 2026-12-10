@@ -44,6 +44,57 @@ pub struct Typography {
     pub title: f32,
 }
 
+/// Fixed and proportional sizes of the download row columns.
+#[derive(Debug, Clone, Copy)]
+pub struct Columns {
+    /// Share of the row width reserved for the file name.
+    pub name_share: f32,
+    /// Smallest file-name column width.
+    pub name_min: f32,
+    /// Largest file-name column width.
+    pub name_max: f32,
+    /// Smallest progress-bar width.
+    pub progress_min: f32,
+    /// Width of the elapsed-time column.
+    pub elapsed: f32,
+    /// Width of the state column.
+    pub state: f32,
+}
+
+/// Sizes of the native dialog windows and their fields.
+#[derive(Debug, Clone, Copy)]
+pub struct Dialogs {
+    pub manual_url: Vec2,
+    pub scan: Vec2,
+    pub download: Vec2,
+    pub download_extension_width: f32,
+    pub download_name_min_width: f32,
+}
+
+/// Geometry of the custom-painted toolbar glyphs.
+#[derive(Debug, Clone, Copy)]
+pub struct Glyphs {
+    pub reach: f32,
+    pub stroke_scale: f32,
+    pub chevron_wing_x: f32,
+    pub chevron_wing_y: f32,
+    pub reload_radius: f32,
+    pub reload_head: f32,
+    pub reload_angle: f32,
+}
+
+/// Layout sizes consumed by screens and dialogs.
+#[derive(Debug, Clone, Copy)]
+pub struct Metrics {
+    pub columns: Columns,
+    pub dialogs: Dialogs,
+    pub glyphs: Glyphs,
+    /// Height cap of the scan-results list.
+    pub scan_list_max_height: f32,
+    /// Characters kept when a scan result URL is shortened.
+    pub url_display_chars: usize,
+}
+
 /// Resolved theme consumed by screens.
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
@@ -51,6 +102,7 @@ pub struct Theme {
     pub spacing: Spacing,
     pub shape: Shape,
     pub typography: Typography,
+    pub metrics: Metrics,
     pub dark: bool,
 }
 
@@ -82,15 +134,16 @@ impl Theme {
                 border: rgb(0xD1, 0xD5, 0xDB),
             }
         };
+        let spacing = Spacing {
+            xs: 4.0,
+            sm: 8.0,
+            md: 12.0,
+            lg: 20.0,
+            xl: 32.0,
+        };
         Self {
             palette,
-            spacing: Spacing {
-                xs: 4.0,
-                sm: 8.0,
-                md: 12.0,
-                lg: 20.0,
-                xl: 32.0,
-            },
+            spacing,
             shape: Shape {
                 corner: 8,
                 border: 1.0,
@@ -100,6 +153,35 @@ impl Theme {
                 body: 15.0,
                 heading: 20.0,
                 title: 28.0,
+            },
+            metrics: Metrics {
+                columns: Columns {
+                    name_share: 0.22,
+                    name_min: 120.0,
+                    name_max: 320.0,
+                    progress_min: 160.0,
+                    elapsed: 120.0,
+                    state: 90.0,
+                },
+                dialogs: Dialogs {
+                    manual_url: Vec2::new(520.0, 210.0),
+                    scan: Vec2::new(680.0, 520.0),
+                    download: Vec2::new(560.0, 380.0),
+                    download_extension_width: 96.0,
+                    download_name_min_width: 120.0,
+                },
+                glyphs: Glyphs {
+                    // Keep the glyph reach tied to the spacing grid.
+                    reach: spacing.sm,
+                    stroke_scale: 2.0,
+                    chevron_wing_x: 0.5,
+                    chevron_wing_y: 0.8,
+                    reload_radius: 0.9,
+                    reload_head: 0.5,
+                    reload_angle: -std::f32::consts::FRAC_PI_4,
+                },
+                scan_list_max_height: 360.0,
+                url_display_chars: 48,
             },
             dark,
         }
@@ -179,4 +261,16 @@ fn visuals(theme: Theme) -> egui::Visuals {
 
 fn rgb(red: u8, green: u8, blue: u8) -> Color32 {
     Color32::from_rgb(red, green, blue)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glyph_reach_follows_spacing() {
+        let theme = Theme::for_dark(true);
+
+        assert_eq!(theme.metrics.glyphs.reach, theme.spacing.sm);
+    }
 }

@@ -5,18 +5,9 @@ use dafa_core::{
 };
 use eframe::egui::{self, RichText};
 
-use crate::theme::Theme;
+use crate::theme::{Columns, Theme};
 use crate::ui::common::{primary_button, state_color, state_key};
 use crate::viewmodel::{file_name, DownloadAction, ViewModel};
-
-// Fixed and proportional column widths keep every row aligned while the progress bar
-// absorbs the remaining space.
-const NAME_SHARE: f32 = 0.22;
-const NAME_MIN_WIDTH: f32 = 120.0;
-const NAME_MAX_WIDTH: f32 = 320.0;
-const PROGRESS_MIN_WIDTH: f32 = 160.0;
-const ELAPSED_WIDTH: f32 = 120.0;
-const STATE_WIDTH: f32 = 90.0;
 
 /// Renders the download queue.
 pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
@@ -122,14 +113,20 @@ fn show_row_columns(
         show_actions(ui, view_model, theme, download);
         show_state(ui, view_model, theme, download);
         show_elapsed(ui, view_model, theme, download);
+        let columns = &theme.metrics.columns;
         let gap = ui.spacing().item_spacing.x;
-        let name_width = (available * NAME_SHARE).clamp(NAME_MIN_WIDTH, NAME_MAX_WIDTH);
-        let progress_width = (ui.available_width() - name_width - gap).max(PROGRESS_MIN_WIDTH);
+        let name_width = name_width(available, columns);
+        let progress_width = (ui.available_width() - name_width - gap).max(columns.progress_min);
         show_progress(ui, view_model, download, progress_width);
         column(ui, name_width, |ui| {
             ui.add(egui::Label::new(RichText::new(name).strong()).truncate());
         });
     });
+}
+
+/// Clamps the proportional file-name column between the theme bounds.
+fn name_width(available: f32, columns: &Columns) -> f32 {
+    (available * columns.name_share).clamp(columns.name_min, columns.name_max)
 }
 
 /// Allocates one fixed-width column on the row line.
@@ -162,7 +159,7 @@ fn show_progress(ui: &mut egui::Ui, view_model: &ViewModel, download: &Download,
 }
 
 fn show_state(ui: &mut egui::Ui, view_model: &ViewModel, theme: &Theme, download: &Download) {
-    column(ui, STATE_WIDTH, |ui| {
+    column(ui, theme.metrics.columns.state, |ui| {
         ui.add(
             egui::Label::new(
                 RichText::new(view_model.t(state_key(download.state())))
@@ -175,7 +172,7 @@ fn show_state(ui: &mut egui::Ui, view_model: &ViewModel, theme: &Theme, download
 }
 
 fn show_elapsed(ui: &mut egui::Ui, view_model: &ViewModel, theme: &Theme, download: &Download) {
-    column(ui, ELAPSED_WIDTH, |ui| {
+    column(ui, theme.metrics.columns.elapsed, |ui| {
         if download.state() == DownloadState::Queued {
             return;
         }
@@ -311,6 +308,18 @@ fn show_confirmation(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Them
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn name_column_clamps_to_theme_bounds() {
+        let columns = Theme::for_dark(true).metrics.columns;
+
+        assert_eq!(name_width(0.0, &columns), columns.name_min);
+        assert_eq!(name_width(10_000.0, &columns), columns.name_max);
+        assert_eq!(
+            name_width(400.0, &columns),
+            (400.0 * columns.name_share).clamp(columns.name_min, columns.name_max)
+        );
+    }
 
     #[test]
     fn queued_row_offers_start() {

@@ -81,9 +81,9 @@ pub fn show(
             ui.add_space(theme.spacing.xs);
 
             ui.horizontal(|ui| {
-                let extension_width = 96.0;
-                let name_width =
-                    (ui.available_width() - extension_width - theme.spacing.sm).max(120.0);
+                let extension_width = theme.metrics.dialogs.download_extension_width;
+                let name_width = (ui.available_width() - extension_width - theme.spacing.sm)
+                    .max(theme.metrics.dialogs.download_name_min_width);
                 ui.vertical(|ui| {
                     field_label(ui, &labels.file_name, theme);
                     let mut name = prompt.file_name.clone();

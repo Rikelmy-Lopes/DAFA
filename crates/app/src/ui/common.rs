@@ -59,7 +59,10 @@ pub fn toolbar_button(
         visuals.bg_stroke,
         egui::StrokeKind::Inside,
     );
-    let stroke = egui::Stroke::new(theme.shape.border * 2.0, visuals.fg_stroke.color);
+    let stroke = egui::Stroke::new(
+        theme.shape.border * theme.metrics.glyphs.stroke_scale,
+        visuals.fg_stroke.color,
+    );
     match icon {
         ToolbarIcon::Back => paint_chevron(ui.painter(), rect.center(), theme, stroke, -1.0),
         ToolbarIcon::Forward => paint_chevron(ui.painter(), rect.center(), theme, stroke, 1.0),
@@ -75,22 +78,27 @@ fn paint_chevron(
     stroke: egui::Stroke,
     direction: f32,
 ) {
-    let reach = theme.spacing.sm;
+    let glyphs = &theme.metrics.glyphs;
+    let reach = glyphs.reach;
     let tip = center + egui::vec2(reach * direction, 0.0);
-    let wing = egui::vec2(-reach * 0.5 * direction, reach * 0.8);
+    let wing = egui::vec2(
+        -reach * glyphs.chevron_wing_x * direction,
+        reach * glyphs.chevron_wing_y,
+    );
     painter.line_segment([tip, center + wing], stroke);
     painter.line_segment([tip, center + egui::vec2(wing.x, -wing.y)], stroke);
 }
 
 fn paint_reload(painter: &egui::Painter, center: egui::Pos2, theme: &Theme, stroke: egui::Stroke) {
-    let reach = theme.spacing.sm;
-    let radius = reach * 0.9;
+    let glyphs = &theme.metrics.glyphs;
+    let reach = glyphs.reach;
+    let radius = reach * glyphs.reload_radius;
     painter.circle_stroke(center, radius, stroke);
-    let angle = -std::f32::consts::FRAC_PI_4;
+    let angle = glyphs.reload_angle;
     let point = center + egui::vec2(radius * angle.cos(), radius * angle.sin());
     let tangent = egui::vec2(-angle.sin(), angle.cos());
     let normal = egui::vec2(-tangent.y, tangent.x);
-    let head = reach * 0.5;
+    let head = reach * glyphs.reload_head;
     let tip = point + tangent * head;
     painter.line_segment([tip, point + normal * head], stroke);
     painter.line_segment([tip, point - normal * head], stroke);

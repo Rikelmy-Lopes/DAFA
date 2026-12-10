@@ -215,7 +215,8 @@ impl DafaApp {
         let mut close_requested = false;
         context.show_viewport_immediate(
             egui::ViewportId::from_hash_of("manual-url-dialog"),
-            dialog_viewport(context, &labels.title, egui::vec2(520.0, 210.0)).with_resizable(false),
+            dialog_viewport(context, &labels.title, theme.metrics.dialogs.manual_url)
+                .with_resizable(false),
             |ui, _class| {
                 close_requested = ui.input(|input| input.viewport().close_requested());
                 egui::Frame::central_panel(ui.style()).show(ui, |ui| {
@@ -248,7 +249,7 @@ impl DafaApp {
         let mut close_requested = false;
         context.show_viewport_immediate(
             egui::ViewportId::from_hash_of("scan-dialog"),
-            dialog_viewport(context, &title, egui::vec2(680.0, 520.0)).with_resizable(true),
+            dialog_viewport(context, &title, theme.metrics.dialogs.scan).with_resizable(true),
             |ui, _class| {
                 close_requested = ui.input(|input| input.viewport().close_requested());
                 egui::Frame::central_panel(ui.style()).show(ui, |ui| {
@@ -282,7 +283,8 @@ fn show_download_dialog(
     let mut close_requested = false;
     context.show_viewport_immediate(
         egui::ViewportId::from_hash_of("download-dialog"),
-        dialog_viewport(context, &labels.title, egui::vec2(560.0, 380.0)).with_resizable(false),
+        dialog_viewport(context, &labels.title, theme.metrics.dialogs.download)
+            .with_resizable(false),
         |ui, _class| {
             close_requested = ui.input(|input| input.viewport().close_requested());
             egui::Frame::central_panel(ui.style()).show(ui, |ui| {
