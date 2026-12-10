@@ -236,6 +236,9 @@ impl DownloadService {
     }
 
     /// Cancels a download and removes partial data once it is safe.
+    ///
+    /// Cancelling a download that is already completed or cancelled is a no-op:
+    /// it has no transfer to stop and no partial data to discard.
     pub fn cancel(&self, id: &DownloadId) -> Result<(), ApplicationError> {
         let now = self.now();
         let (was_running, had_control) = {
@@ -245,16 +248,13 @@ impl DownloadService {
                 .downloads
                 .get_mut(id)
                 .ok_or(ApplicationError::DownloadNotFound)?;
-            let running = download.state() == DownloadState::Running;
-            if !matches!(
+            if matches!(
                 download.state(),
-                DownloadState::Queued
-                    | DownloadState::Running
-                    | DownloadState::Paused
-                    | DownloadState::Failed
+                DownloadState::Completed | DownloadState::Cancelled
             ) {
-                download.cancel()?;
+                return Ok(());
             }
+            let running = download.state() == DownloadState::Running;
             let control = self.controls()?.get(id).cloned();
             if let Some(control) = &control {
                 control.stop(StopIntent::Discard);
@@ -518,5 +518,98 @@ mod tests {
         assert_eq!(error.to_string(), "download not found");
         let domain = DomainError::NotQueued;
         assert_eq!(domain.to_string(), "download is not part of the queue");
+    }
+
+    #[test]
+    fn cancel_stops_a_running_download_and_discards_its_partial_file() {
+        let gate = Arc::new(Gate::default());
+        let test = fixture_with(Arc::new(GateTransport(gate.clone())), Config::default());
+        let id = test
+            .service
+            .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
+            .expect("queued");
+
+        let service = test.service.clone();
+        let worker_id = id.clone();
+        let worker = thread::spawn(move || service.start(&worker_id));
+        gate.wait_entered(1);
+
+        test.service.cancel(&id).expect("cancel");
+        gate.release();
+        worker.join().expect("join").expect("start");
+
+        let download = &test.service.list_downloads().expect("list")[0];
+        assert_eq!(download.state(), DownloadState::Cancelled);
+        assert!(
+            test.storage
+                .discarded
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|path| path.as_path() == download.destination()),
+            "cancelling must stop the transfer and discard the partial file"
+        );
+    }
+
+    #[test]
+    fn cancel_removes_a_queued_download() {
+        let test = fixture();
+        let id = test
+            .service
+            .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
+            .expect("queued");
+
+        test.service.cancel(&id).expect("cancel");
+
+        let download = &test.service.list_downloads().expect("list")[0];
+        assert_eq!(download.state(), DownloadState::Cancelled);
+        assert_eq!(test.storage.discarded.lock().expect("lock").len(), 1);
+    }
+
+    #[test]
+    fn cancel_on_a_completed_download_is_a_no_op() {
+        let test = fixture();
+        let id = test
+            .service
+            .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
+            .expect("queued");
+        test.service.start(&id).expect("start");
+
+        assert_eq!(
+            test.service.list_downloads().expect("list")[0].state(),
+            DownloadState::Completed
+        );
+
+        test.service
+            .cancel(&id)
+            .expect("cancel a completed download");
+
+        let download = &test.service.list_downloads().expect("list")[0];
+        assert_eq!(download.state(), DownloadState::Completed);
+        assert!(
+            test.storage.discarded.lock().expect("lock").is_empty(),
+            "cancelling a completed download must not delete the file"
+        );
+    }
+
+    #[test]
+    fn cancel_on_a_cancelled_download_is_a_no_op() {
+        let test = fixture();
+        let id = test
+            .service
+            .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
+            .expect("queued");
+        test.service.cancel(&id).expect("cancel");
+        let discarded = test.storage.discarded.lock().expect("lock").len();
+
+        test.service.cancel(&id).expect("cancel again");
+
+        let download = &test.service.list_downloads().expect("list")[0];
+        assert_eq!(download.state(), DownloadState::Cancelled);
+        assert_eq!(
+            test.storage.discarded.lock().expect("lock").len(),
+            discarded,
+            "cancelling an already cancelled download must not discard again"
+        );
     }
 }
