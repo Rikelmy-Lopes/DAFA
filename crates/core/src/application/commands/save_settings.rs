@@ -30,7 +30,12 @@ impl Command for SaveSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::application::commands::test_support::fixture;
+    use crate::application::commands::start_download::StartDownload;
+    use crate::application::commands::test_support::{fixture, fixture_with, Gate, GateTransport};
+    use std::path::PathBuf;
+    use std::sync::{mpsc, Arc};
+    use std::thread;
+    use std::time::Duration;
 
     #[test]
     fn saves_valid_settings() {
@@ -56,5 +61,46 @@ mod tests {
         };
 
         assert!(SaveSettings::new(config).execute(&test.context()).is_err());
+    }
+
+    #[test]
+    fn saves_settings_while_a_transfer_is_running() {
+        let gate = Arc::new(Gate::default());
+        let test = fixture_with(Arc::new(GateTransport(gate.clone())), Config::default());
+        let id = test
+            .service
+            .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
+            .expect("queued");
+        let context = test.context();
+        let worker_id = id.clone();
+        let worker = thread::spawn(move || StartDownload::new(worker_id).execute(&context));
+        gate.wait_entered(1);
+
+        let config = Config {
+            max_concurrent_downloads: 3,
+            ..test.config.clone()
+        };
+        let (sender, receiver) = mpsc::channel();
+        let save_context = test.context();
+        let saver =
+            thread::spawn(move || sender.send(SaveSettings::new(config).execute(&save_context)));
+        let result = receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("settings must save while a transfer runs");
+
+        gate.release();
+        worker.join().expect("join worker").expect("start");
+        saver
+            .join()
+            .expect("join saver")
+            .expect("send settings result");
+        result.expect("save settings");
+        assert_eq!(
+            test.settings
+                .current()
+                .expect("current")
+                .max_concurrent_downloads,
+            3
+        );
     }
 }

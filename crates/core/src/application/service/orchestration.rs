@@ -197,7 +197,8 @@ impl DownloadService {
         let current = self.controls()?.get(id).cloned();
         match current {
             Some(current) if Arc::ptr_eq(&current, &control) => {
-                self.controls()?.remove(id);
+                // Keep the control entry until the final state transition, so a
+                // pause or cancel that arrives now still finds it.
             }
             Some(_) => {
                 // A newer run owns the download (pause then resume): leave the
@@ -215,6 +216,7 @@ impl DownloadService {
             if control.intent() == StopIntent::Discard {
                 self.inner.ports.storage.discard(&request.destination)?;
             }
+            self.controls()?.remove(id);
             return Ok(());
         }
 
@@ -222,9 +224,15 @@ impl DownloadService {
             Ok(outcome) => {
                 let destination =
                     self.publish_extension(&request.destination, outcome.extension.as_deref());
-                self.finish_completed(id, &destination, outcome.downloaded, outcome.total)
+                self.finish_completed(
+                    id,
+                    &destination,
+                    &control,
+                    outcome.downloaded,
+                    outcome.total,
+                )
             }
-            Err(error) => self.finish_failed(id, error.to_string()),
+            Err(error) => self.finish_failed(id, &control, error.to_string()),
         }
     }
 
@@ -274,23 +282,44 @@ impl DownloadService {
         &self,
         id: &DownloadId,
         destination: &Path,
+        control: &TransferControl,
         downloaded: u64,
         total: Option<u64>,
     ) -> Result<(), ApplicationError> {
         let now = self.now();
-        {
+        let mut abandoned = None;
+        let completed = {
             let mut state = self.state()?;
             let download = state
                 .downloads
                 .get_mut(id)
                 .ok_or(ApplicationError::DownloadNotFound)?;
-            if download.state() != DownloadState::Running {
-                return Ok(());
+            if download.state() != DownloadState::Running || control.stopped() {
+                // A pause or cancel won the race after the transport returned.
+                if control.intent() == StopIntent::Discard {
+                    abandoned = Some(destination.to_path_buf());
+                }
+                self.controls()?.remove(id);
+                false
+            } else {
+                // Completion progress is authoritative: clamp it instead of
+                // rejecting, so published bytes always reach a final state.
+                let published = total.map_or(downloaded, |limit| downloaded.min(limit));
+                let published = published.max(download.downloaded());
+                let _ = download.record_progress(published, total);
+                download.stop_timing(now);
+                download.set_destination(destination.to_path_buf());
+                download.complete()?;
+                self.controls()?.remove(id);
+                true
             }
-            download.record_progress(downloaded, total)?;
-            download.stop_timing(now);
-            download.set_destination(destination.to_path_buf());
-            download.complete()?;
+        };
+        if let Some(destination) = abandoned {
+            self.inner.ports.storage.discard(&destination)?;
+            return Ok(());
+        }
+        if !completed {
+            return Ok(());
         }
         self.drop_transfer_slot(id)?;
         self.persist();
@@ -300,18 +329,39 @@ impl DownloadService {
         Ok(())
     }
 
-    fn finish_failed(&self, id: &DownloadId, message: String) -> Result<(), ApplicationError> {
+    fn finish_failed(
+        &self,
+        id: &DownloadId,
+        control: &TransferControl,
+        message: String,
+    ) -> Result<(), ApplicationError> {
         let now = self.now();
-        {
+        let mut abandoned = None;
+        let failed = {
             let mut state = self.state()?;
             let Some(download) = state.downloads.get_mut(id) else {
+                self.controls()?.remove(id);
                 return Ok(());
             };
-            if download.state() != DownloadState::Running {
-                return Ok(());
+            if download.state() != DownloadState::Running || control.stopped() {
+                if control.intent() == StopIntent::Discard {
+                    abandoned = Some(download.destination().to_path_buf());
+                }
+                self.controls()?.remove(id);
+                false
+            } else {
+                download.stop_timing(now);
+                download.fail(message.clone())?;
+                self.controls()?.remove(id);
+                true
             }
-            download.stop_timing(now);
-            download.fail(message.clone())?;
+        };
+        if let Some(destination) = abandoned {
+            self.inner.ports.storage.discard(&destination)?;
+            return Ok(());
+        }
+        if !failed {
+            return Ok(());
         }
         self.persist();
         self.log_download(
@@ -360,5 +410,51 @@ impl DownloadService {
             &format!("download progress: {downloaded} of {total_label} bytes"),
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::commands::test_support::fixture_with;
+    use crate::application::config::Config;
+    use crate::application::ports::{
+        DownloadTransport, TransferOutcome, TransferRequest, TransportError,
+    };
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    /// Reports more bytes than the declared total, as a misbehaving server may.
+    struct OverreportingTransport;
+
+    impl DownloadTransport for OverreportingTransport {
+        fn download(
+            &self,
+            _request: &TransferRequest,
+            on_progress: &mut dyn FnMut(u64, Option<u64>),
+            _cancelled: &dyn Fn() -> bool,
+        ) -> Result<TransferOutcome, TransportError> {
+            on_progress(12, Some(10));
+            Ok(TransferOutcome {
+                downloaded: 12,
+                total: Some(10),
+                extension: Some("jpg".to_owned()),
+            })
+        }
+    }
+
+    #[test]
+    fn overreported_completion_progress_still_completes() {
+        let test = fixture_with(Arc::new(OverreportingTransport), Config::default());
+        let id = test
+            .service
+            .queue_download("https://example.test/a.jpg", PathBuf::from("a.jpg"))
+            .expect("queued");
+
+        test.service.start(&id).expect("start");
+
+        let download = &test.service.list_downloads().expect("list")[0];
+        assert_eq!(download.state(), DownloadState::Completed);
+        assert_eq!(download.downloaded(), 10);
     }
 }

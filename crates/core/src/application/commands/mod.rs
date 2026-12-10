@@ -41,6 +41,7 @@ pub trait Command: Send + Sync {
 pub(crate) mod test_support {
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{
         mpsc::{self, Receiver},
         Arc, Barrier, Condvar, Mutex,
@@ -82,6 +83,28 @@ pub(crate) mod test_support {
         config: Config,
         transfer_wait_timeout: Duration,
     ) -> Fixture {
+        fixture_full(
+            transport,
+            config,
+            transfer_wait_timeout,
+            Arc::new(FixedClock),
+        )
+    }
+
+    pub(crate) fn fixture_with_clock(
+        transport: Arc<dyn DownloadTransport>,
+        config: Config,
+        clock: Arc<dyn Clock>,
+    ) -> Fixture {
+        fixture_full(transport, config, Duration::from_secs(5), clock)
+    }
+
+    fn fixture_full(
+        transport: Arc<dyn DownloadTransport>,
+        config: Config,
+        transfer_wait_timeout: Duration,
+        clock: Arc<dyn Clock>,
+    ) -> Fixture {
         let (sender, receiver) = mpsc::channel();
         let storage = Arc::new(MemoryStorage::default());
         let repository = Arc::new(MemoryDownloadRepository::default());
@@ -90,7 +113,7 @@ pub(crate) mod test_support {
                 ServicePorts {
                     transport: transport.clone(),
                     storage: storage.clone(),
-                    clock: Arc::new(FixedClock),
+                    clock,
                     ids: Arc::new(SequentialIds::default()),
                     logger: Arc::new(NoopLogger),
                     downloads: repository.clone(),
@@ -396,6 +419,64 @@ pub(crate) mod test_support {
     impl Clock for FixedClock {
         fn now(&self) -> SystemTime {
             SystemTime::UNIX_EPOCH
+        }
+    }
+
+    /// Blocks the first clock read after a transfer returns, exposing the gap
+    /// between the transport result and the final state transition.
+    pub(crate) struct CompletionClock {
+        armed: AtomicBool,
+        gate: Arc<Gate>,
+    }
+
+    impl CompletionClock {
+        pub(crate) fn new(gate: Arc<Gate>) -> Self {
+            Self {
+                armed: AtomicBool::new(false),
+                gate,
+            }
+        }
+
+        /// Arms the clock so the next `now` call waits on the gate.
+        pub(crate) fn arm(&self) {
+            self.armed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Clock for CompletionClock {
+        fn now(&self) -> SystemTime {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.gate.wait();
+            }
+            SystemTime::UNIX_EPOCH
+        }
+    }
+
+    /// Completes the transfer, then arms a completion clock before returning.
+    pub(crate) struct CompletionTransport {
+        clock: Arc<CompletionClock>,
+    }
+
+    impl CompletionTransport {
+        pub(crate) fn new(clock: Arc<CompletionClock>) -> Self {
+            Self { clock }
+        }
+    }
+
+    impl DownloadTransport for CompletionTransport {
+        fn download(
+            &self,
+            _request: &TransferRequest,
+            on_progress: &mut dyn FnMut(u64, Option<u64>),
+            _cancelled: &dyn Fn() -> bool,
+        ) -> Result<TransferOutcome, TransportError> {
+            on_progress(10, Some(10));
+            self.clock.arm();
+            Ok(TransferOutcome {
+                downloaded: 10,
+                total: Some(10),
+                extension: Some("jpg".to_owned()),
+            })
         }
     }
 

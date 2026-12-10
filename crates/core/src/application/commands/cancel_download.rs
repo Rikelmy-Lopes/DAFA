@@ -30,7 +30,10 @@ impl Command for CancelDownload {
 mod tests {
     use super::*;
     use crate::application::commands::start_download::StartDownload;
-    use crate::application::commands::test_support::{fixture, fixture_with, Gate, GateTransport};
+    use crate::application::commands::test_support::{
+        fixture, fixture_with, fixture_with_clock, CompletionClock, CompletionTransport, Gate,
+        GateTransport,
+    };
     use crate::application::config::Config;
     use crate::domain::download::DownloadState;
     use std::path::PathBuf;
@@ -83,5 +86,39 @@ mod tests {
             DownloadState::Cancelled
         );
         assert_eq!(test.storage.discarded.lock().expect("lock").len(), 1);
+    }
+
+    #[test]
+    fn cancelling_during_completion_discards_the_published_file() {
+        let release = Arc::new(Gate::default());
+        let clock = Arc::new(CompletionClock::new(release.clone()));
+        let transport = Arc::new(CompletionTransport::new(clock.clone()));
+        let test = fixture_with_clock(transport, Config::default(), clock);
+        let id = test
+            .service
+            .queue_download("https://example.test/a.jpg", PathBuf::from("a.jpg"))
+            .expect("queued");
+        let context = test.context();
+        let worker_id = id.clone();
+        let worker = thread::spawn(move || StartDownload::new(worker_id).execute(&context));
+        release.wait_entered(1);
+
+        CancelDownload::new(id.clone())
+            .execute(&test.context())
+            .expect("cancel");
+        release.release();
+        worker.join().expect("join").expect("start");
+
+        let download = &test.service.list_downloads().expect("list")[0];
+        assert_eq!(download.state(), DownloadState::Cancelled);
+        assert!(
+            test.storage
+                .discarded
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|path| path.as_path() == download.destination()),
+            "cancelling must discard the published file"
+        );
     }
 }

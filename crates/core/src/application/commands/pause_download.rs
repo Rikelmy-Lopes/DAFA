@@ -31,7 +31,8 @@ mod tests {
     use super::*;
     use crate::application::commands::start_download::StartDownload;
     use crate::application::commands::test_support::{
-        fixture, fixture_with, Gate, GateTransport, GatedTransport,
+        fixture, fixture_with, fixture_with_clock, CompletionClock, CompletionTransport, Gate,
+        GateTransport, GatedTransport,
     };
     use crate::application::config::Config;
     use crate::application::ports::{DownloadTransport, TransferOutcome, TransferRequest};
@@ -215,5 +216,40 @@ mod tests {
         start_worker.join().expect("join start").expect("start");
 
         assert_eq!(state, DownloadState::Paused);
+    }
+
+    #[test]
+    fn pauses_a_download_after_every_byte_is_published() {
+        let release = Arc::new(Gate::default());
+        let clock = Arc::new(CompletionClock::new(release.clone()));
+        let transport = Arc::new(CompletionTransport::new(clock.clone()));
+        let test = fixture_with_clock(transport, Config::default(), clock);
+        let id = test
+            .service
+            .queue_download("https://example.test/a.jpg", PathBuf::from("a.jpg"))
+            .expect("queued");
+        let context = test.context();
+        let worker_id = id.clone();
+        let worker = std::thread::spawn(move || StartDownload::new(worker_id).execute(&context));
+        release.wait_entered(1);
+
+        PauseDownload::new(id.clone())
+            .execute(&test.context())
+            .expect("pause");
+        release.release();
+        worker.join().expect("join").expect("start");
+
+        let download = &test.service.list_downloads().expect("list")[0];
+        assert_eq!(download.state(), DownloadState::Paused);
+        assert!(
+            !test
+                .storage
+                .discarded
+                .lock()
+                .expect("lock")
+                .iter()
+                .any(|path| path.as_path() == download.destination()),
+            "a paused download keeps its published file"
+        );
     }
 }
