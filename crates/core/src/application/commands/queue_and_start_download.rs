@@ -30,12 +30,8 @@ impl Command for QueueAndStartDownload {
         let id = context
             .downloads
             .queue_download(&self.url, self.destination.clone())?;
-        match context.downloads.start(&id) {
-            Ok(()) => Ok(()),
-            // The download stays queued when the concurrency limit is reached.
-            Err(ApplicationError::ConcurrencyLimitReached) => Ok(()),
-            Err(error) => Err(error),
-        }
+        context.downloads.start(&id)?;
+        Ok(())
     }
 }
 

@@ -75,7 +75,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_resume_when_the_concurrency_limit_is_reached() {
+    fn queues_a_resume_when_the_concurrency_limit_is_reached() {
         let gate = Arc::new(Gate::default());
         let test = fixture_with(
             Arc::new(GateTransport(gate.clone())),
@@ -114,21 +114,23 @@ mod tests {
         let third_worker = thread::spawn(move || StartDownload::new(third).execute(&third_context));
         gate.wait_entered(3);
 
-        let result = ResumeDownload::new(first).execute(&test.context());
-        assert!(matches!(
-            result,
-            Err(ApplicationError::ConcurrencyLimitReached)
-        ));
+        let result = ResumeDownload::new(first.clone()).execute(&test.context());
+        assert!(result.is_ok());
+        assert_eq!(
+            test.service.list_downloads().expect("list")[0].state(),
+            DownloadState::Queued
+        );
 
         gate.release();
         first_worker.join().expect("join first").expect("first");
         second_worker.join().expect("join second").expect("second");
         third_worker.join().expect("join third").expect("third");
 
+        // The pending resume runs as soon as one of the active transfers ends.
         let downloads = test.service.list_downloads().expect("list");
-        assert_eq!(downloads[0].state(), DownloadState::Paused);
-        assert_eq!(downloads[1].state(), DownloadState::Completed);
-        assert_eq!(downloads[2].state(), DownloadState::Completed);
+        assert!(downloads
+            .iter()
+            .all(|download| download.state() == DownloadState::Completed));
     }
 
     #[test]

@@ -18,9 +18,6 @@ pub enum ApplicationError {
     /// Only HTTP and HTTPS sources are supported.
     #[error("unsupported url scheme: {0}")]
     UnsupportedScheme(String),
-    /// The configured concurrency limit is already in use.
-    #[error("concurrency limit reached")]
-    ConcurrencyLimitReached,
     /// The previous transfer did not stop within the configured wait limit.
     #[error("previous transfer is still running")]
     PreviousTransferStillRunning,

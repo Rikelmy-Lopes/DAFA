@@ -226,6 +226,46 @@ pub(crate) mod test_support {
         }
     }
 
+    /// Records the order in which transfers begin, then blocks on a shared gate.
+    pub(crate) struct SequenceTransport {
+        gate: Arc<Gate>,
+        order: Mutex<Vec<String>>,
+    }
+
+    impl SequenceTransport {
+        pub(crate) fn new(gate: Arc<Gate>) -> Self {
+            Self {
+                gate,
+                order: Mutex::new(Vec::new()),
+            }
+        }
+
+        pub(crate) fn order(&self) -> Vec<String> {
+            self.order.lock().expect("lock").clone()
+        }
+    }
+
+    impl DownloadTransport for SequenceTransport {
+        fn download(
+            &self,
+            request: &TransferRequest,
+            on_progress: &mut dyn FnMut(u64, Option<u64>),
+            cancelled: &dyn Fn() -> bool,
+        ) -> Result<TransferOutcome, TransportError> {
+            self.order.lock().expect("lock").push(request.url.clone());
+            self.gate.wait();
+            if cancelled() {
+                return Err(TransportError::Cancelled);
+            }
+            on_progress(10, Some(10));
+            Ok(TransferOutcome {
+                downloaded: 10,
+                total: Some(10),
+                extension: Some("jpg".to_owned()),
+            })
+        }
+    }
+
     #[derive(Default)]
     pub(crate) struct PanicOnceTransport {
         calls: std::sync::atomic::AtomicUsize,

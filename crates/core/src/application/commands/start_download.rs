@@ -30,14 +30,13 @@ impl Command for StartDownload {
 mod tests {
     use super::*;
     use crate::application::commands::test_support::{
-        fixture, fixture_with, FailingTransport, GatedTransport,
+        fixture, fixture_with, FailingTransport, Gate, GateTransport, SequenceTransport,
     };
     use crate::application::config::Config;
-    use crate::application::errors::ApplicationError;
     use crate::application::events::DomainEvent;
     use crate::domain::download::DownloadState;
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Barrier};
+    use std::sync::Arc;
 
     #[test]
     fn completes_a_transfer() {
@@ -74,10 +73,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_start_when_the_concurrency_limit_is_reached() {
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let transport = Arc::new(GatedTransport::new(entered.clone(), release.clone()));
+    fn queues_a_start_when_the_concurrency_limit_is_reached() {
+        let gate = Arc::new(Gate::default());
+        let transport = Arc::new(GateTransport(gate.clone()));
         let test = fixture_with(
             transport,
             Config {
@@ -98,15 +96,74 @@ mod tests {
             StartDownload::new(first).execute(&context).expect("first");
         });
 
-        entered.wait();
+        gate.wait_entered(1);
         let result = StartDownload::new(second).execute(&test.context());
 
-        assert!(matches!(
-            result,
-            Err(ApplicationError::ConcurrencyLimitReached)
-        ));
-        release.wait();
+        assert!(result.is_ok());
+        assert_eq!(
+            test.service.list_downloads().expect("list")[1].state(),
+            DownloadState::Queued
+        );
+        gate.release();
         worker.join().expect("join");
+        assert_eq!(
+            test.service.list_downloads().expect("list")[1].state(),
+            DownloadState::Completed
+        );
+    }
+
+    #[test]
+    fn starts_queued_downloads_in_first_in_first_out_order() {
+        let gate = Arc::new(Gate::default());
+        let recorder = Arc::new(SequenceTransport::new(gate.clone()));
+        let test = fixture_with(
+            recorder.clone(),
+            Config {
+                max_concurrent_downloads: 1,
+                ..Config::default()
+            },
+        );
+        let first = test
+            .service
+            .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
+            .expect("first");
+        let second = test
+            .service
+            .queue_download("https://example.test/b.bin", PathBuf::from("b.bin"))
+            .expect("second");
+        let third = test
+            .service
+            .queue_download("https://example.test/c.bin", PathBuf::from("c.bin"))
+            .expect("third");
+        let context = test.context();
+        let worker = std::thread::spawn(move || {
+            StartDownload::new(first).execute(&context).expect("first");
+        });
+        gate.wait_entered(1);
+
+        StartDownload::new(second)
+            .execute(&test.context())
+            .expect("second");
+        StartDownload::new(third)
+            .execute(&test.context())
+            .expect("third");
+
+        assert_eq!(recorder.order(), vec!["https://example.test/a.bin"]);
+        gate.release();
+        worker.join().expect("join");
+
+        assert_eq!(
+            recorder.order(),
+            vec![
+                "https://example.test/a.bin",
+                "https://example.test/b.bin",
+                "https://example.test/c.bin",
+            ]
+        );
+        let downloads = test.service.list_downloads().expect("list");
+        assert!(downloads
+            .iter()
+            .all(|download| download.state() == DownloadState::Completed));
     }
 
     #[test]

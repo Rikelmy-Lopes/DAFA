@@ -92,7 +92,7 @@ Failed -> Queued (retry) or Cancelled
 Queued/Running/Paused/Failed -> Cancelled
 ```
 
-`Completed` and `Cancelled` are terminal. Remove is a queue operation, not a state. Progress is monotonic within a run and bounded by the total size.
+`Completed` and `Cancelled` are terminal. Remove is a queue operation, not a state. Progress is monotonic within a run and bounded by the total size. `Queued` is runtime-only: the UI shows it as `Queue`, the saved file records it as `Paused`, and a restart restores it as `Paused`.
 
 Domain events include `DownloadQueued`, `DownloadStarted`, `DownloadProgress`, `DownloadPaused`, `DownloadResumed`, `DownloadCompleted`, `DownloadFailed`, `DownloadCancelled` and `QueueChanged`. Progress is coalesced before it reaches the UI; the UI does not need every transport chunk.
 
@@ -144,7 +144,7 @@ The transport may reduce `segment_count` when the server does not support ranges
 
 The download list lives in its own `downloads.json`, never in the configuration file. The service saves the list after every lifecycle change: queue, start, pause, resume, failure, completion, cancellation and removal. Saves are atomic, following the same temporary-file-and-rename rule as configuration.
 
-On startup the list is restored in queue order. A download saved while running is restored as paused, because no transfer survives the process; the user resumes it explicitly. Stored progress is refreshed from the `.part` file left on disk, so a resume continues from the real byte offset. A malformed or unsupported file is logged as a warning and the application starts with an empty list.
+On startup the list is restored in queue order. A download saved while running or queued is restored as paused, because no transfer or queue membership survives the process; the user resumes it explicitly. Stored progress is refreshed from the `.part` file left on disk, so a resume continues from the real byte offset. The waiting list is not persisted, so after a restart a queued or paused download waits for a new start or resume request. A malformed or unsupported file is logged as a warning and the application starts with an empty list.
 
 ## Logging
 
@@ -164,6 +164,8 @@ Never log secrets, credentials or a full URL with a query string. Log a redacted
 The egui thread owns UI state. The webview owns its platform UI-thread lifecycle and communicates only by messages. Download and filesystem work runs on background workers; results cross back through channels or messages. Only the UI thread touches egui state.
 
 Segment transfers are bounded by both `segment_count` and the global download limit. The storage adapter coordinates byte writes so segments do not corrupt the destination. Cancellation is cooperative: workers stop at checkpoints, and the use case decides whether partial data is kept for resume or removed. Shutdown stops new work, waits for or cancels active work, flushes logs and saves configuration atomically.
+
+When the download limit is reached, a start or resume request does not fail. The download joins a first-in, first-out waiting list in request order, and the service starts the next waiting download as soon as an active transfer ends. Only an explicit start or resume joins this list, so a download added without starting stays queued until the user starts it.
 
 There is no global mutable state. The composition root owns the object graph and injects it.
 

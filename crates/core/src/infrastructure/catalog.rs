@@ -71,6 +71,11 @@ mod tests {
     }
 
     #[test]
+    fn queued_state_is_displayed_as_queue() {
+        assert_eq!(catalog().translate("en", "downloads.state.queued"), "Queue");
+    }
+
+    #[test]
     fn missing_key_falls_back_to_english_for_a_selected_locale() {
         let mut catalog = catalog();
         let mut german = BTreeMap::new();

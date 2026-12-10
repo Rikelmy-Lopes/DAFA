@@ -1,10 +1,10 @@
-//! Command that pauses a running download.
+//! Command that pauses a running or queued download.
 
 use crate::application::commands::{Command, CommandContext};
 use crate::application::errors::ApplicationError;
 use crate::domain::download::DownloadId;
 
-/// Pauses one running download.
+/// Pauses one running or queued download.
 pub struct PauseDownload {
     id: DownloadId,
 }
@@ -34,10 +34,8 @@ mod tests {
         fixture, fixture_with, Gate, GateTransport, GatedTransport,
     };
     use crate::application::config::Config;
-    use crate::application::errors::ApplicationError;
     use crate::application::ports::{DownloadTransport, TransferOutcome, TransferRequest};
     use crate::domain::download::DownloadState;
-    use crate::domain::errors::DomainError;
     use std::path::PathBuf;
     use std::sync::{mpsc, Arc, Barrier, Mutex};
     use std::time::Duration;
@@ -67,26 +65,57 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_queued_download() {
+    fn pauses_a_queued_download() {
         let test = fixture();
         let id = test
             .service
             .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
             .expect("queued");
 
-        let result = PauseDownload::new(id).execute(&test.context());
+        PauseDownload::new(id)
+            .execute(&test.context())
+            .expect("pause");
 
-        assert!(matches!(
-            result,
-            Err(ApplicationError::Domain(DomainError::InvalidTransition {
-                from: DownloadState::Queued,
-                to: DownloadState::Paused,
-                ..
-            }))
-        ));
         assert_eq!(
             test.service.list_downloads().expect("list")[0].state(),
-            DownloadState::Queued
+            DownloadState::Paused
+        );
+    }
+
+    #[test]
+    fn pausing_a_queued_download_removes_it_from_the_waiting_list() {
+        let gate = Arc::new(Gate::default());
+        let test = fixture_with(
+            Arc::new(GateTransport(gate.clone())),
+            Config {
+                max_concurrent_downloads: 1,
+                ..Config::default()
+            },
+        );
+        let first = test
+            .service
+            .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
+            .expect("first");
+        let second = test
+            .service
+            .queue_download("https://example.test/b.bin", PathBuf::from("b.bin"))
+            .expect("second");
+        let context = test.context();
+        let worker = std::thread::spawn(move || StartDownload::new(first).execute(&context));
+        gate.wait_entered(1);
+        StartDownload::new(second.clone())
+            .execute(&test.context())
+            .expect("second queued");
+
+        PauseDownload::new(second)
+            .execute(&test.context())
+            .expect("pause queued");
+        gate.release();
+        worker.join().expect("join").expect("first");
+
+        assert_eq!(
+            test.service.list_downloads().expect("list")[1].state(),
+            DownloadState::Paused
         );
     }
 

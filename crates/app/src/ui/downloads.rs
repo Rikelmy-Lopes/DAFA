@@ -216,7 +216,7 @@ fn show_actions(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme, do
 fn row_buttons(state: DownloadState, id: &DownloadId) -> Vec<RowButton> {
     match state {
         DownloadState::Queued => vec![
-            RowButton::Command("downloads.action.start", DownloadAction::Start(id.clone())),
+            RowButton::Command("downloads.action.pause", DownloadAction::Pause(id.clone())),
             RowButton::Command(
                 "downloads.action.cancel",
                 DownloadAction::Cancel(id.clone()),

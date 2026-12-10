@@ -127,8 +127,9 @@ impl Download {
 
     /// Rebuilds a download from persisted data.
     ///
-    /// A snapshot taken while running is restored as paused: no transfer exists
-    /// after a restart, so only an explicit resume may move it back to running.
+    /// A snapshot taken while running or queued is restored as paused: no
+    /// transfer or queue membership survives a restart, so only an explicit
+    /// start or resume may move it back to running.
     pub fn restore(snapshot: DownloadSnapshot) -> Result<Self, DomainError> {
         if snapshot.url.trim().is_empty() {
             return Err(DomainError::EmptyUrl);
@@ -141,7 +142,10 @@ impl Download {
                 });
             }
         }
-        let state = if snapshot.state == DownloadState::Running {
+        let state = if matches!(
+            snapshot.state,
+            DownloadState::Running | DownloadState::Queued
+        ) {
             DownloadState::Paused
         } else {
             snapshot.state
@@ -160,12 +164,20 @@ impl Download {
     }
 
     /// Captures the state that must survive a restart.
+    ///
+    /// Queue membership is runtime-only, so a queued download is saved as
+    /// paused and never restored into the queue.
     pub fn snapshot(&self, now: SystemTime) -> DownloadSnapshot {
+        let state = if self.state == DownloadState::Queued {
+            DownloadState::Paused
+        } else {
+            self.state
+        };
         DownloadSnapshot {
             id: self.id.clone(),
             url: self.url.clone(),
             destination: self.destination.clone(),
-            state: self.state,
+            state,
             downloaded: self.downloaded,
             total: self.total,
             last_error: self.last_error.clone(),
@@ -246,7 +258,7 @@ impl Download {
         self.transition(DownloadState::Running)
     }
 
-    /// Moves a running download into the paused state.
+    /// Moves a running or queued download into the paused state.
     pub fn pause(&mut self) -> Result<(), DomainError> {
         self.transition(DownloadState::Paused)
     }
@@ -294,6 +306,11 @@ impl Download {
         Ok(())
     }
 
+    /// Moves a paused download back to the waiting queue, keeping its progress.
+    pub fn queue(&mut self) -> Result<(), DomainError> {
+        self.transition(DownloadState::Queued)
+    }
+
     /// Records progress, keeping it monotonic and bounded by the total size.
     pub fn record_progress(
         &mut self,
@@ -327,6 +344,7 @@ impl Download {
         let allowed = matches!(
             (self.state, next),
             (DownloadState::Queued, DownloadState::Running)
+                | (DownloadState::Queued, DownloadState::Paused)
                 | (DownloadState::Running, DownloadState::Paused)
                 | (DownloadState::Paused, DownloadState::Running)
                 | (DownloadState::Running, DownloadState::Completed)
@@ -487,6 +505,46 @@ mod tests {
         assert_eq!(download.state(), DownloadState::Paused);
         assert_eq!(download.downloaded(), 4);
         assert_eq!(download.total(), Some(10));
+    }
+
+    #[test]
+    fn restored_queued_download_starts_paused() {
+        let snapshot = DownloadSnapshot {
+            id: DownloadId::new("dl-1").expect("valid id"),
+            url: "https://example.test/file.bin".to_owned(),
+            destination: PathBuf::from("file.bin"),
+            state: DownloadState::Queued,
+            downloaded: 0,
+            total: None,
+            last_error: None,
+            elapsed: Duration::ZERO,
+        };
+
+        let download = Download::restore(snapshot).expect("restore");
+
+        assert_eq!(download.state(), DownloadState::Paused);
+    }
+
+    #[test]
+    fn queued_download_snapshot_is_saved_as_paused() {
+        let download = download();
+
+        let snapshot = download.snapshot(SystemTime::UNIX_EPOCH);
+
+        assert_eq!(snapshot.state, DownloadState::Paused);
+    }
+
+    #[test]
+    fn paused_download_can_join_the_queue_without_losing_progress() {
+        let mut download = download();
+        download.start().expect("start");
+        download.record_progress(4, Some(10)).expect("progress");
+        download.pause().expect("pause");
+
+        download.queue().expect("queue");
+
+        assert_eq!(download.state(), DownloadState::Queued);
+        assert_eq!(download.downloaded(), 4);
     }
 
     #[test]

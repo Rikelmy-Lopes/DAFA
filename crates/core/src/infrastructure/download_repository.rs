@@ -87,7 +87,8 @@ impl DownloadRecord {
 
 fn state_name(state: DownloadState) -> &'static str {
     match state {
-        DownloadState::Queued => "queued",
+        // Queue membership only lives in memory: never write it to disk.
+        DownloadState::Queued => "paused",
         DownloadState::Running => "running",
         DownloadState::Paused => "paused",
         DownloadState::Completed => "completed",
@@ -98,7 +99,8 @@ fn state_name(state: DownloadState) -> &'static str {
 
 fn parse_state(value: &str) -> Option<DownloadState> {
     match value {
-        "queued" => Some(DownloadState::Queued),
+        // Older files may contain "queued"; restore it as paused.
+        "queued" => Some(DownloadState::Paused),
         "running" => Some(DownloadState::Running),
         "paused" => Some(DownloadState::Paused),
         "completed" => Some(DownloadState::Completed),
@@ -205,6 +207,33 @@ mod tests {
         let loaded = repository.load().expect("load");
 
         assert_eq!(loaded, expected);
+    }
+
+    #[test]
+    fn queued_download_is_written_as_paused() {
+        let (_directory, repository) = repository();
+        let mut queued = snapshot();
+        queued.state = DownloadState::Queued;
+
+        repository.save(&[queued]).expect("save");
+
+        let text = fs::read_to_string(repository.file_path()).expect("read");
+        assert!(text.contains("\"state\": \"paused\""));
+        assert!(!text.contains("queued"));
+    }
+
+    #[test]
+    fn legacy_queued_state_loads_as_paused() {
+        let (_directory, repository) = repository();
+        fs::write(
+            repository.file_path(),
+            r#"{"version":1,"downloads":[{"id":"dl-1","url":"https://example.test/a.bin","destination":"a.bin","state":"queued","downloaded":0}]}"#,
+        )
+        .expect("write");
+
+        let loaded = repository.load().expect("load");
+
+        assert_eq!(loaded[0].state, DownloadState::Paused);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Download use cases: queueing, lifecycle transitions and transfer orchestration.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
@@ -18,6 +18,7 @@ use crate::application::ports::{
 };
 use crate::application::scan::downloads::type_for_extension;
 use crate::domain::download::{Download, DownloadId, DownloadSnapshot, DownloadState};
+use crate::domain::errors::DomainError;
 use crate::domain::queue::Queue;
 
 /// Ports injected into the download service.
@@ -38,9 +39,28 @@ pub struct ServicePorts {
     pub transfer_wait_timeout: Duration,
 }
 
+/// What a waiting download should do once capacity is available.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingAction {
+    /// Start a queued download.
+    Start,
+    /// Resume a paused download.
+    Resume,
+}
+
+/// One download waiting for a free transfer slot, in the order it was requested.
+#[derive(Debug, Clone)]
+struct PendingStart {
+    id: DownloadId,
+    action: PendingAction,
+}
+
 struct ServiceState {
     downloads: BTreeMap<DownloadId, Download>,
     queue: Queue,
+    // Downloads the user asked to start or resume while every slot was busy. The
+    // order is the request order, so the queue is strictly first in, first out.
+    pending: VecDeque<PendingStart>,
 }
 
 /// Why a transfer was stopped. Cleanup uses this, never the download's later state.
@@ -150,6 +170,17 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 type Transfers = BTreeMap<DownloadId, Arc<TransferSlot>>;
 
+/// Transfer handles reserved by a download that is starting or resuming.
+type StartedTransfer = (Arc<TransferControl>, Arc<TransferSlot>);
+
+/// One pending download that has been taken and reserved for a transfer.
+struct ClaimedTransfer {
+    id: DownloadId,
+    action: PendingAction,
+    control: Arc<TransferControl>,
+    slot: Arc<TransferSlot>,
+}
+
 struct Inner {
     ports: ServicePorts,
     config: RwLock<Config>,
@@ -199,17 +230,36 @@ fn ordered_downloads(state: &ServiceState) -> Vec<&Download> {
     result
 }
 
-fn ensure_capacity(state: &ServiceState, id: &DownloadId) -> Result<(), ApplicationError> {
-    if !state.downloads.contains_key(id) {
-        return Err(ApplicationError::DownloadNotFound);
-    }
+/// Returns true when another transfer may run without exceeding the limit.
+fn has_capacity(state: &ServiceState) -> bool {
     let active = state
         .downloads
         .values()
         .filter(|download| download.state() == DownloadState::Running)
         .count();
-    if active >= state.queue.max_concurrent() {
-        return Err(ApplicationError::ConcurrencyLimitReached);
+    active < state.queue.max_concurrent()
+}
+
+/// Returns the lifecycle state a pending action expects before it may run.
+fn expected_state(action: PendingAction) -> DownloadState {
+    match action {
+        PendingAction::Start => DownloadState::Queued,
+        PendingAction::Resume => DownloadState::Paused,
+    }
+}
+
+/// Rejects a pending action whose download is no longer in the expected state.
+fn ensure_expected_state(
+    id: &DownloadId,
+    state: DownloadState,
+    action: PendingAction,
+) -> Result<(), ApplicationError> {
+    if state != expected_state(action) {
+        return Err(ApplicationError::Domain(DomainError::InvalidTransition {
+            id: id.clone(),
+            from: state,
+            to: DownloadState::Running,
+        }));
     }
     Ok(())
 }
@@ -232,6 +282,7 @@ impl DownloadService {
         let mut state = ServiceState {
             downloads: BTreeMap::new(),
             queue,
+            pending: VecDeque::new(),
         };
         match ports.downloads.load() {
             Ok(records) => {
@@ -363,50 +414,220 @@ impl DownloadService {
         Ok(self.inner.ports.transport.probe_metadata(parsed.as_str())?)
     }
 
-    /// Starts a queued download and runs its transfer to completion.
+    /// Starts a queued download, or queues it when the limit is already in use.
     pub fn start(&self, id: &DownloadId) -> Result<(), ApplicationError> {
+        self.request_start(id, PendingAction::Start)
+    }
+
+    /// Starts a download when a transfer can begin, or queues it for later.
+    ///
+    /// When the limit is reached the download joins the pending queue instead of
+    /// failing, so the user never sees a concurrency error.
+    fn request_start(
+        &self,
+        id: &DownloadId,
+        action: PendingAction,
+    ) -> Result<(), ApplicationError> {
+        let has_pending = {
+            let state = self.state()?;
+            !state.pending.is_empty()
+        };
+        if has_pending {
+            self.enqueue_pending(id, action)?;
+            self.pump();
+            return Ok(());
+        }
+        match self.begin(id, action)? {
+            Some((control, slot)) => {
+                let result = self.run_started(id, action, control, slot);
+                self.pump();
+                result
+            }
+            None => {
+                self.enqueue_pending(id, action)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Moves a download into the running state and reserves its transfer slot.
+    ///
+    /// Returns `None` when no capacity is free, so the caller can queue it instead.
+    fn begin(
+        &self,
+        id: &DownloadId,
+        action: PendingAction,
+    ) -> Result<Option<StartedTransfer>, ApplicationError> {
+        {
+            let state = self.state()?;
+            let download = state
+                .downloads
+                .get(id)
+                .ok_or(ApplicationError::DownloadNotFound)?;
+            ensure_expected_state(id, download.state(), action)?;
+            if !has_capacity(&state) {
+                return Ok(None);
+            }
+        }
         let slot = self.idle_transfer_slot(id)?;
         let control = Arc::new(TransferControl::new());
         let now = self.now();
         {
             let mut state = self.state()?;
-            ensure_capacity(&state, id)?;
+            if !has_capacity(&state) {
+                return Ok(None);
+            }
+            let current = state
+                .downloads
+                .get(id)
+                .ok_or(ApplicationError::DownloadNotFound)?
+                .state();
+            ensure_expected_state(id, current, action)?;
             let download = state
                 .downloads
                 .get_mut(id)
                 .ok_or(ApplicationError::DownloadNotFound)?;
-            download.start()?;
+            match action {
+                PendingAction::Start => download.start()?,
+                PendingAction::Resume => download.resume()?,
+            }
             download.begin_timing(now);
             // Register and activate together so pause cannot observe a running
             // download without a cancellation flag.
             self.controls()?.insert(id.clone(), control.clone());
             slot.begin();
         }
+        Ok(Some((control, slot)))
+    }
+
+    /// Publishes the start event and runs one transfer to completion.
+    fn run_started(
+        &self,
+        id: &DownloadId,
+        action: PendingAction,
+        control: Arc<TransferControl>,
+        slot: Arc<TransferSlot>,
+    ) -> Result<(), ApplicationError> {
         self.persist();
-        self.emit(DomainEvent::DownloadStarted { id: id.clone() });
+        let event = match action {
+            PendingAction::Start => DomainEvent::DownloadStarted { id: id.clone() },
+            PendingAction::Resume => DomainEvent::DownloadResumed { id: id.clone() },
+        };
+        self.emit(event);
         self.run_transfer(id, control, slot)
     }
 
-    /// Pauses a running download.
+    /// Adds a download to the pending queue once, keeping first-in-first-out order.
+    ///
+    /// A paused download that waits for capacity becomes queued, so the row shows
+    /// the runtime queue state instead of paused.
+    fn enqueue_pending(
+        &self,
+        id: &DownloadId,
+        action: PendingAction,
+    ) -> Result<(), ApplicationError> {
+        let mut state = self.state()?;
+        let download = state
+            .downloads
+            .get_mut(id)
+            .ok_or(ApplicationError::DownloadNotFound)?;
+        match action {
+            PendingAction::Start => {
+                ensure_expected_state(id, download.state(), PendingAction::Start)?;
+            }
+            PendingAction::Resume => {
+                ensure_expected_state(id, download.state(), PendingAction::Resume)?;
+                download.queue()?;
+            }
+        }
+        if !state.pending.iter().any(|pending| &pending.id == id) {
+            state.pending.push_back(PendingStart {
+                id: id.clone(),
+                action: PendingAction::Start,
+            });
+        }
+        drop(state);
+        self.emit(DomainEvent::QueueChanged);
+        Ok(())
+    }
+
+    /// Takes the next pending download when capacity allows.
+    fn claim_next(&self) -> Result<Option<ClaimedTransfer>, ApplicationError> {
+        loop {
+            let next = {
+                let mut state = self.state()?;
+                let Some(front) = state.pending.front().cloned() else {
+                    return Ok(None);
+                };
+                if !has_capacity(&state) {
+                    return Ok(None);
+                }
+                state.pending.pop_front();
+                front
+            };
+            match self.begin(&next.id, next.action) {
+                Ok(Some((control, slot))) => {
+                    return Ok(Some(ClaimedTransfer {
+                        id: next.id,
+                        action: next.action,
+                        control,
+                        slot,
+                    }));
+                }
+                Ok(None) => {
+                    // Another transfer took the last slot after the peek.
+                    if let Ok(mut state) = self.state() {
+                        state.pending.push_front(next);
+                    }
+                    return Ok(None);
+                }
+                Err(error) => {
+                    // The download was cancelled or removed while it waited.
+                    self.inner
+                        .ports
+                        .logger
+                        .warn(&format!("skipped a queued start: {error}"));
+                }
+            }
+        }
+    }
+
+    /// Runs pending downloads until the limit is reached or the queue is empty.
+    fn pump(&self) {
+        while let Ok(Some(claimed)) = self.claim_next() {
+            if let Err(error) =
+                self.run_started(&claimed.id, claimed.action, claimed.control, claimed.slot)
+            {
+                self.inner
+                    .ports
+                    .logger
+                    .error(&format!("could not run a queued download: {error}"));
+            }
+        }
+    }
+
+    /// Pauses a running download or parks a queued one.
     pub fn pause(&self, id: &DownloadId) -> Result<(), ApplicationError> {
         let now = self.now();
         {
             let mut state = self.state()?;
+            // Pausing a queued download drops it from the waiting list, so it is
+            // never started automatically while it sits paused.
+            state.pending.retain(|pending| &pending.id != id);
             let download = state
                 .downloads
                 .get_mut(id)
                 .ok_or(ApplicationError::DownloadNotFound)?;
-            if download.state() != DownloadState::Running {
-                download.pause()?;
+            if download.state() == DownloadState::Running {
+                let control = self
+                    .controls()?
+                    .get(id)
+                    .cloned()
+                    .ok_or(ApplicationError::DownloadNotFound)?;
+                // Stop intent, flag and state change happen under one state lock.
+                // The worker sees Keep before it can observe the running state ending.
+                control.stop(StopIntent::Keep);
             }
-            let control = self
-                .controls()?
-                .get(id)
-                .cloned()
-                .ok_or(ApplicationError::DownloadNotFound)?;
-            // Stop intent, flag and state change happen under one state lock. The
-            // worker sees Keep before it can observe the running state ending.
-            control.stop(StopIntent::Keep);
             download.pause()?;
             download.stop_timing(now);
         }
@@ -415,46 +636,9 @@ impl DownloadService {
         Ok(())
     }
 
-    /// Resumes a paused download.
+    /// Resumes a paused download, or queues it when the limit is already in use.
     pub fn resume(&self, id: &DownloadId) -> Result<(), ApplicationError> {
-        // Reject impossible resumes before waiting, so a full queue or a wrong
-        // state fails fast instead of timing out.
-        {
-            let state = self.state()?;
-            ensure_capacity(&state, id)?;
-            let download = state
-                .downloads
-                .get(id)
-                .ok_or(ApplicationError::DownloadNotFound)?;
-            if download.state() != DownloadState::Paused {
-                return Err(ApplicationError::Domain(
-                    crate::domain::errors::DomainError::InvalidTransition {
-                        id: id.clone(),
-                        from: download.state(),
-                        to: DownloadState::Running,
-                    },
-                ));
-            }
-        }
-        // Wait before touching the state so a timeout leaves the download paused.
-        let slot = self.idle_transfer_slot(id)?;
-        let control = Arc::new(TransferControl::new());
-        let now = self.now();
-        {
-            let mut state = self.state()?;
-            ensure_capacity(&state, id)?;
-            let download = state
-                .downloads
-                .get_mut(id)
-                .ok_or(ApplicationError::DownloadNotFound)?;
-            download.resume()?;
-            download.begin_timing(now);
-            self.controls()?.insert(id.clone(), control.clone());
-            slot.begin();
-        }
-        self.persist();
-        self.emit(DomainEvent::DownloadResumed { id: id.clone() });
-        self.run_transfer(id, control, slot)
+        self.request_start(id, PendingAction::Resume)
     }
 
     /// Cancels a download and removes partial data once it is safe.
@@ -462,6 +646,7 @@ impl DownloadService {
         let now = self.now();
         let (was_running, had_control) = {
             let mut state = self.state()?;
+            state.pending.retain(|pending| &pending.id != id);
             let download = state
                 .downloads
                 .get_mut(id)
@@ -497,6 +682,7 @@ impl DownloadService {
     /// Returns a failed or paused download to the queue.
     pub fn retry(&self, id: &DownloadId) -> Result<(), ApplicationError> {
         let mut state = self.state()?;
+        state.pending.retain(|pending| &pending.id != id);
         let download = state
             .downloads
             .get_mut(id)
@@ -529,6 +715,7 @@ impl DownloadService {
                 control.stop(StopIntent::Discard);
             }
             let destination = download.destination().to_path_buf();
+            state.pending.retain(|pending| &pending.id != id);
             state.downloads.remove(id);
             state.queue.remove(id)?;
             destination
@@ -864,7 +1051,7 @@ mod tests {
     use std::thread;
 
     #[test]
-    fn queued_download_survives_a_restart() {
+    fn queued_download_restarts_as_paused() {
         let test = fixture();
         let id = test
             .service
@@ -876,7 +1063,7 @@ mod tests {
 
         assert_eq!(downloads.len(), 1);
         assert_eq!(downloads[0].id(), &id);
-        assert_eq!(downloads[0].state(), DownloadState::Queued);
+        assert_eq!(downloads[0].state(), DownloadState::Paused);
     }
 
     #[test]
