@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 
 use dafa_core::{is_download_url, DiscoveredFile, FileType};
 use eframe::egui;
@@ -46,6 +47,11 @@ impl BrowserWebView {
         let ipc_messages = messages.clone();
         let navigation_messages = messages.clone();
         let download_messages = messages.clone();
+        // URL of the page the application last reported as loaded. IPC from any
+        // other page is dropped, so a page cannot inject scans or downloads.
+        let loaded_url = Arc::new(Mutex::new(None::<String>));
+        let ipc_loaded_url = loaded_url.clone();
+        let page_loaded_url = loaded_url.clone();
         let bounds = bounds(rect, scale);
         let builder = WebViewBuilder::new()
             .with_url(initial_url)
@@ -53,6 +59,14 @@ impl BrowserWebView {
             .with_focused(false)
             .with_initialization_script(scanners::initialization_script())
             .with_ipc_handler(move |request| {
+                let sender = request.uri().to_string();
+                let loaded = ipc_loaded_url
+                    .lock()
+                    .map(|url| url.clone())
+                    .unwrap_or_else(|poison| poison.into_inner().clone());
+                if !is_from_loaded_page(&sender, loaded.as_deref()) {
+                    return;
+                }
                 let body = request.body();
                 if let Ok(items) = serde_json::from_str::<Vec<ScannedItem>>(body) {
                     let discovered = items
@@ -85,6 +99,10 @@ impl BrowserWebView {
                 if matches!(event, PageLoadEvent::Started) {
                     let _ = messages.send(BrowserMessage::LoadStarted);
                 } else if matches!(event, PageLoadEvent::Finished) {
+                    page_loaded_url
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .replace(url.clone());
                     let _ = messages.send(BrowserMessage::Loaded(url));
                 }
             });
@@ -179,6 +197,17 @@ impl BrowserWebView {
     }
 }
 
+/// Returns true when the IPC sender is the page the application last loaded.
+///
+/// The fragment is ignored: an anchor jump keeps the same document.
+fn is_from_loaded_page(sender: &str, loaded: Option<&str>) -> bool {
+    loaded.is_some_and(|loaded| without_fragment(loaded) == without_fragment(sender))
+}
+
+fn without_fragment(url: &str) -> &str {
+    url.split('#').next().unwrap_or(url)
+}
+
 fn bounds(rect: egui::Rect, scale: f32) -> Rect {
     let x = (rect.min.x * scale).round() as i32;
     let y = (rect.min.y * scale).round() as i32;
@@ -228,5 +257,42 @@ mod tests {
 
         assert_eq!(hidden.size, Size::Physical(PhysicalSize::new(640, 480)));
         assert_eq!(bounds.size, hidden.size);
+    }
+
+    #[test]
+    fn ipc_from_the_loaded_page_is_accepted() {
+        assert!(is_from_loaded_page(
+            "https://example.test/page",
+            Some("https://example.test/page")
+        ));
+    }
+
+    #[test]
+    fn ipc_from_a_different_page_is_dropped() {
+        assert!(!is_from_loaded_page(
+            "https://evil.test/page",
+            Some("https://example.test/page")
+        ));
+    }
+
+    #[test]
+    fn ipc_before_any_page_load_is_dropped() {
+        assert!(!is_from_loaded_page("https://example.test/page", None));
+    }
+
+    #[test]
+    fn ipc_from_the_same_page_with_a_fragment_is_accepted() {
+        assert!(is_from_loaded_page(
+            "https://example.test/page#section",
+            Some("https://example.test/page")
+        ));
+    }
+
+    #[test]
+    fn ipc_from_another_path_is_dropped() {
+        assert!(!is_from_loaded_page(
+            "https://example.test/other",
+            Some("https://example.test/page")
+        ));
     }
 }
