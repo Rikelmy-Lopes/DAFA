@@ -116,16 +116,9 @@ impl HttpTransport {
 
 impl DownloadTransport for HttpTransport {
     fn probe_metadata(&self, url: &str) -> Result<SourceMetadata, TransportError> {
-        let head = self.client.head(url).send().map_err(network_failure)?;
-        let head_metadata = metadata_from_headers(head.headers());
-        match classify_probe(head.status(), head.headers()) {
-            ProbeResponse::Size(size) => return Ok(head_metadata.with_size(Some(size))),
-            ProbeResponse::Failed(status) => return Err(TransportError::HttpStatus(status)),
-            ProbeResponse::RetryRange => {}
-        }
-
-        // Some servers reject HEAD. A one-byte range request still reports the
-        // full size through Content-Range without transferring the file.
+        // Probe with the same method as the transfer. A server may answer HEAD
+        // through a different redirect chain than GET, so a HEAD probe can
+        // report the size of an error page instead of the file.
         let ranged = self
             .client
             .get(url)
@@ -134,9 +127,18 @@ impl DownloadTransport for HttpTransport {
             .map_err(network_failure)?;
         let ranged_metadata = metadata_from_headers(ranged.headers());
         match classify_probe(ranged.status(), ranged.headers()) {
-            ProbeResponse::Size(size) => Ok(ranged_metadata.with_size(Some(size))),
+            ProbeResponse::Size(size) => return Ok(ranged_metadata.with_size(Some(size))),
+            ProbeResponse::Failed(status) => return Err(TransportError::HttpStatus(status)),
+            ProbeResponse::Fallback => {}
+        }
+
+        // Servers that reject ranges still answer HEAD with the file size.
+        let head = self.client.head(url).send().map_err(network_failure)?;
+        let head_metadata = metadata_from_headers(head.headers());
+        match classify_probe(head.status(), head.headers()) {
+            ProbeResponse::Size(size) => Ok(head_metadata.with_size(Some(size))),
             ProbeResponse::Failed(status) => Err(TransportError::HttpStatus(status)),
-            ProbeResponse::RetryRange => Ok(ranged_metadata),
+            ProbeResponse::Fallback => Ok(head_metadata),
         }
     }
 
@@ -468,7 +470,7 @@ fn content_disposition_file_name(value: &str) -> Option<String> {
 /// Outcome of reading the size headers of one probe response.
 enum ProbeResponse {
     Size(u64),
-    RetryRange,
+    Fallback,
     Failed(u16),
 }
 
@@ -476,14 +478,16 @@ fn classify_probe(status: StatusCode, headers: &reqwest::header::HeaderMap) -> P
     if status.is_success() {
         return match response_total(headers, 0) {
             Some(size) => ProbeResponse::Size(size),
-            None => ProbeResponse::RetryRange,
+            None => ProbeResponse::Fallback,
         };
     }
     if matches!(
         status,
-        StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+        StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::NOT_IMPLEMENTED
+            | StatusCode::RANGE_NOT_SATISFIABLE
     ) {
-        return ProbeResponse::RetryRange;
+        return ProbeResponse::Fallback;
     }
     ProbeResponse::Failed(status.as_u16())
 }
@@ -712,22 +716,26 @@ mod tests {
     }
 
     #[test]
-    fn probe_falls_back_to_a_range_request_when_head_is_rejected() {
+    fn probe_falls_back_when_the_server_rejects_the_range_request() {
         assert!(matches!(
             classify_probe(StatusCode::METHOD_NOT_ALLOWED, &headers(&[])),
-            ProbeResponse::RetryRange
+            ProbeResponse::Fallback
         ));
         assert!(matches!(
             classify_probe(StatusCode::NOT_IMPLEMENTED, &headers(&[])),
-            ProbeResponse::RetryRange
+            ProbeResponse::Fallback
+        ));
+        assert!(matches!(
+            classify_probe(StatusCode::RANGE_NOT_SATISFIABLE, &headers(&[])),
+            ProbeResponse::Fallback
         ));
     }
 
     #[test]
-    fn probe_retries_with_a_range_request_when_no_size_header_exists() {
+    fn probe_falls_back_when_no_size_header_exists() {
         assert!(matches!(
             classify_probe(StatusCode::OK, &headers(&[])),
-            ProbeResponse::RetryRange
+            ProbeResponse::Fallback
         ));
     }
 
@@ -803,5 +811,88 @@ mod tests {
         };
 
         assert_eq!(metadata.with_size(Some(2048)).size_bytes, Some(2048));
+    }
+
+    #[test]
+    fn probe_prefers_the_range_response_over_a_head_error_page() {
+        use std::sync::atomic::Ordering;
+
+        use crate::infrastructure::storage::FsStorage;
+
+        let (url, stop, server) = probe_server();
+        let transport = HttpTransport::new(Arc::new(FsStorage)).expect("transport");
+
+        let metadata = transport.probe_metadata(&url).expect("probe");
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().expect("server");
+        // The HEAD branch answers with a small HTML page, like the Zorin
+        // mirror. Only the ranged GET reports the real file size.
+        assert_eq!(metadata.size_bytes, Some(4_227_858_432));
+    }
+
+    /// Serves one small HEAD page and a one-byte range of a large file.
+    fn probe_server() -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        const HEAD_PAGE: &str = concat!(
+            "HTTP/1.1 200 OK\r\n",
+            "Content-Type: text/html\r\n",
+            "Content-Length: 7177\r\n",
+            "Connection: close\r\n\r\n"
+        );
+        const RANGE: &str = concat!(
+            "HTTP/1.1 206 Partial Content\r\n",
+            "Content-Type: application/x-iso9660-image\r\n",
+            "Content-Range: bytes 0-0/4227858432\r\n",
+            "Content-Length: 1\r\n",
+            "Connection: close\r\n\r\n",
+            "X"
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!(
+            "http://{}/Zorin-OS-18.2-Core-64-bit.iso",
+            listener.local_addr().expect("address")
+        );
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let server = std::thread::spawn(move || {
+            while !flag.load(Ordering::SeqCst) {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    Err(_) => return,
+                };
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut request = String::new();
+                reader.read_line(&mut request).expect("request line");
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).expect("header") == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let response = if request.starts_with("HEAD ") {
+                    HEAD_PAGE
+                } else {
+                    RANGE
+                };
+                stream.write_all(response.as_bytes()).expect("response");
+            }
+        });
+        (url, stop, server)
     }
 }
