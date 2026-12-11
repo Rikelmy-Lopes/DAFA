@@ -22,7 +22,7 @@ impl Command for StartDownload {
     }
 
     fn execute(&self, context: &CommandContext) -> Result<(), ApplicationError> {
-        context.downloads.start(&self.id)
+        context.downloads.start_async(&self.id)
     }
 }
 
@@ -30,7 +30,8 @@ impl Command for StartDownload {
 mod tests {
     use super::*;
     use crate::application::commands::test_support::{
-        fixture, fixture_with, FailingTransport, Gate, GateTransport, SequenceTransport,
+        fixture, fixture_with, wait_for_completion, wait_for_state, FailingTransport, Gate,
+        GateTransport, SequenceTransport,
     };
     use crate::application::config::Config;
     use crate::application::events::DomainEvent;
@@ -48,6 +49,7 @@ mod tests {
         let command = StartDownload::new(id.clone());
 
         command.execute(&test.context()).expect("execute");
+        wait_for_state(&test, &id, DownloadState::Completed);
 
         let downloads = test.service.list_downloads().expect("list");
         assert_eq!(downloads[0].state(), DownloadState::Completed);
@@ -65,9 +67,10 @@ mod tests {
             .service
             .queue_download("https://example.test/b.bin", PathBuf::from("b.bin"))
             .expect("queued");
-        StartDownload::new(first)
+        StartDownload::new(first.clone())
             .execute(&test.context())
             .expect("first");
+        wait_for_state(&test, &first, DownloadState::Completed);
 
         assert!(StartDownload::new(second).execute(&test.context()).is_ok());
     }
@@ -106,6 +109,7 @@ mod tests {
         );
         gate.release();
         worker.join().expect("join");
+        wait_for_completion(&test, 2);
         assert_eq!(
             test.service.list_downloads().expect("list")[1].state(),
             DownloadState::Completed
@@ -151,6 +155,7 @@ mod tests {
         assert_eq!(recorder.order(), vec!["https://example.test/a.bin"]);
         gate.release();
         worker.join().expect("join");
+        wait_for_completion(&test, 3);
 
         assert_eq!(
             recorder.order(),
@@ -177,6 +182,7 @@ mod tests {
         StartDownload::new(id.clone())
             .execute(&test.context())
             .expect("start");
+        wait_for_state(&test, &id, DownloadState::Failed);
 
         let download = &test.service.list_downloads().expect("list")[0];
         assert_eq!(download.state(), DownloadState::Failed);
@@ -196,9 +202,10 @@ mod tests {
             .queue_download("https://example.test/image", PathBuf::from("image.img"))
             .expect("queued");
 
-        StartDownload::new(id)
+        StartDownload::new(id.clone())
             .execute(&test.context())
             .expect("execute");
+        wait_for_state(&test, &id, DownloadState::Completed);
 
         let downloads = test.service.list_downloads().expect("list");
         assert_eq!(
@@ -215,9 +222,10 @@ mod tests {
             .queue_download("https://example.test/archive", PathBuf::from("archive.rar"))
             .expect("queued");
 
-        StartDownload::new(id)
+        StartDownload::new(id.clone())
             .execute(&test.context())
             .expect("execute");
+        wait_for_state(&test, &id, DownloadState::Completed);
 
         let downloads = test.service.list_downloads().expect("list");
         assert_eq!(
@@ -234,9 +242,10 @@ mod tests {
             .queue_download("https://example.test/script", PathBuf::from("script.py"))
             .expect("queued");
 
-        StartDownload::new(id)
+        StartDownload::new(id.clone())
             .execute(&test.context())
             .expect("execute");
+        wait_for_state(&test, &id, DownloadState::Completed);
 
         let downloads = test.service.list_downloads().expect("list");
         assert_eq!(
@@ -252,17 +261,19 @@ mod tests {
             .service
             .queue_download("https://example.test/first", PathBuf::from("file.jpg"))
             .expect("first");
-        StartDownload::new(first)
+        StartDownload::new(first.clone())
             .execute(&test.context())
             .expect("first");
+        wait_for_state(&test, &first, DownloadState::Completed);
 
         let second = test
             .service
             .queue_download("https://example.test/second", PathBuf::from("file.img"))
             .expect("second");
-        StartDownload::new(second)
+        StartDownload::new(second.clone())
             .execute(&test.context())
             .expect("second");
+        wait_for_state(&test, &second, DownloadState::Completed);
 
         let downloads = test.service.list_downloads().expect("list");
         assert_eq!(downloads[0].destination(), Path::new("file.jpg"));

@@ -38,7 +38,8 @@ impl Command for OpenDownload {
 mod tests {
     use super::*;
     use crate::application::commands::start_download::StartDownload;
-    use crate::application::commands::test_support::fixture;
+    use crate::application::commands::test_support::{fixture, wait_for_state};
+    use crate::domain::download::DownloadState;
     use std::path::PathBuf;
 
     #[test]
@@ -51,6 +52,7 @@ mod tests {
         StartDownload::new(id.clone())
             .execute(&test.context())
             .expect("start");
+        wait_for_state(&test, &id, DownloadState::Completed);
 
         OpenDownload::new(id)
             .execute(&test.context())

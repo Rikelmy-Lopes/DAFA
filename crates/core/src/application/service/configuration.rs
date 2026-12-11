@@ -1,5 +1,7 @@
 //! Live configuration use cases.
 
+use std::sync::atomic::Ordering;
+
 use crate::application::config::Config;
 use crate::application::errors::ApplicationError;
 
@@ -17,6 +19,11 @@ impl DownloadService {
 
     /// Applies validated configuration to live behaviour.
     pub fn apply_config(&self, config: &Config) -> Result<(), ApplicationError> {
+        let _update = self
+            .inner
+            .config_updates
+            .lock()
+            .map_err(|_| ApplicationError::LockPoisoned)?;
         config.validate()?;
         {
             let mut current = self
@@ -44,10 +51,34 @@ impl DownloadService {
     /// Applies a global download speed cap to running transfers without
     /// persisting it. The settings UI previews a slider change with this and
     /// keeps it only when the user saves.
+    ///
+    /// Previews are ordered by the moment the call starts: the highest request
+    /// wins even when threads enter in a different order, and a preview never
+    /// re-reads and overwrites the other configuration fields.
     pub fn apply_speed_limit(&self, bytes_per_second: u64) -> Result<(), ApplicationError> {
-        let mut config = self.config()?.clone();
-        config.download_speed_limit = bytes_per_second;
-        self.apply_config(&config)
+        let request = self.inner.speed_requests.fetch_add(1, Ordering::SeqCst) + 1;
+        let _update = self
+            .inner
+            .config_updates
+            .lock()
+            .map_err(|_| ApplicationError::LockPoisoned)?;
+        if request <= self.inner.applied_speed_request.load(Ordering::SeqCst) {
+            // A newer request already applied its value; keep it.
+            return Ok(());
+        }
+        {
+            let mut current = self
+                .inner
+                .config
+                .write()
+                .map_err(|_| ApplicationError::LockPoisoned)?;
+            current.download_speed_limit = bytes_per_second;
+        }
+        self.inner
+            .applied_speed_request
+            .store(request, Ordering::SeqCst);
+        self.inner.bandwidth.set_limit(bytes_per_second);
+        Ok(())
     }
 }
 
@@ -112,6 +143,59 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn concurrent_speed_previews_keep_one_value_and_leave_other_fields_alone() {
+        let test = fixture();
+        let values: Vec<u64> = (1..=16).map(|value| value * 1024).collect();
+        let handles: Vec<_> = values
+            .iter()
+            .map(|value| {
+                let service = test.service.clone();
+                let value = *value;
+                thread::spawn(move || service.apply_speed_limit(value))
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("join").expect("apply preview");
+        }
+
+        let config = test.service.config().expect("config");
+        assert!(
+            values.contains(&config.download_speed_limit),
+            "a concurrent preview must leave one of the requested values"
+        );
+        let default = Config::default();
+        assert_eq!(config.locale, default.locale);
+        assert_eq!(
+            config.max_concurrent_downloads,
+            default.max_concurrent_downloads
+        );
+        assert_eq!(config.segment_count, default.segment_count);
+    }
+
+    #[test]
+    fn the_last_speed_preview_after_a_burst_wins() {
+        let test = fixture();
+        let handles: Vec<_> = (1..=8)
+            .map(|value| {
+                let service = test.service.clone();
+                thread::spawn(move || service.apply_speed_limit(value * 1024))
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("join").expect("apply preview");
+        }
+
+        test.service
+            .apply_speed_limit(9 * 1024)
+            .expect("final preview");
+
+        assert_eq!(
+            test.service.config().expect("config").download_speed_limit,
+            9 * 1024
+        );
     }
 
     #[test]

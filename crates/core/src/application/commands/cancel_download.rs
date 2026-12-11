@@ -31,12 +31,12 @@ mod tests {
     use super::*;
     use crate::application::commands::start_download::StartDownload;
     use crate::application::commands::test_support::{
-        fixture, fixture_with, fixture_with_clock, CompletionClock, CompletionTransport, Gate,
-        GateTransport,
+        fixture, fixture_with, fixture_with_clock, wait_until, CompletionClock,
+        CompletionTransport, Gate, GateTransport,
     };
     use crate::application::config::Config;
     use crate::domain::download::DownloadState;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::thread;
 
@@ -57,6 +57,18 @@ mod tests {
             .expect("cancel");
         gate.release();
         worker.join().expect("join").expect("start");
+        let destination = PathBuf::from("a.bin");
+        wait_until(
+            || {
+                test.storage
+                    .discarded
+                    .lock()
+                    .expect("lock")
+                    .iter()
+                    .any(|path| path == &destination)
+            },
+            "the cancelled transfer to discard its partial file",
+        );
 
         let download = &test.service.list_downloads().expect("list")[0];
         assert_eq!(download.state(), DownloadState::Cancelled);
@@ -108,6 +120,17 @@ mod tests {
             .expect("cancel");
         release.release();
         worker.join().expect("join").expect("start");
+        wait_until(
+            || {
+                test.storage
+                    .discarded
+                    .lock()
+                    .expect("lock")
+                    .iter()
+                    .any(|path| path.as_path() == Path::new("a.jpg"))
+            },
+            "the cancelled completion to discard the published file",
+        );
 
         let download = &test.service.list_downloads().expect("list")[0];
         assert_eq!(download.state(), DownloadState::Cancelled);

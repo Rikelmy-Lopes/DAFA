@@ -30,7 +30,7 @@ impl Command for QueueAndStartDownload {
         let id = context
             .downloads
             .queue_download(&self.url, self.destination.clone())?;
-        context.downloads.start(&id)?;
+        context.downloads.start_async(&id)?;
         Ok(())
     }
 }
@@ -41,7 +41,9 @@ mod tests {
     use std::thread;
 
     use super::*;
-    use crate::application::commands::test_support::{fixture, fixture_with, Gate, GateTransport};
+    use crate::application::commands::test_support::{
+        fixture, fixture_with, wait_for_completion, Gate, GateTransport,
+    };
     use crate::application::config::Config;
     use crate::domain::download::DownloadState;
 
@@ -52,6 +54,7 @@ mod tests {
         QueueAndStartDownload::new("https://example.test/a.bin", PathBuf::from("a.bin"))
             .execute(&test.context())
             .expect("execute");
+        wait_for_completion(&test, 1);
 
         let downloads = test.service.list_downloads().expect("list");
         assert_eq!(downloads.len(), 1);
@@ -83,6 +86,7 @@ mod tests {
 
         gate.release();
         worker.join().expect("join").expect("first");
+        wait_for_completion(&test, 2);
     }
 
     #[test]

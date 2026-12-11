@@ -18,7 +18,7 @@ use crate::application::ports::{
 };
 use crate::application::service::{DownloadService, ServicePorts};
 use crate::application::settings::SettingsService;
-use crate::domain::download::{DownloadId, DownloadSnapshot};
+use crate::domain::download::{DownloadId, DownloadSnapshot, DownloadState};
 
 pub(crate) struct Fixture {
     pub(crate) service: Arc<DownloadService>,
@@ -102,6 +102,46 @@ fn fixture_full(
         transport,
         logger,
     }
+}
+
+/// Polls a condition until it holds, failing after a bounded wait.
+pub(crate) fn wait_until(mut condition: impl FnMut() -> bool, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Waits until one download reaches the expected lifecycle state.
+pub(crate) fn wait_for_state(test: &Fixture, id: &DownloadId, expected: DownloadState) {
+    wait_until(
+        || {
+            test.service
+                .list_downloads()
+                .expect("list")
+                .iter()
+                .find(|download| download.id() == id)
+                .is_some_and(|download| download.state() == expected)
+        },
+        &format!("download {} to become {expected:?}", id.as_str()),
+    );
+}
+
+/// Waits until the expected number of downloads complete.
+pub(crate) fn wait_for_completion(test: &Fixture, count: usize) {
+    wait_until(
+        || {
+            test.service
+                .list_downloads()
+                .expect("list")
+                .iter()
+                .filter(|download| download.state() == DownloadState::Completed)
+                .count()
+                >= count
+        },
+        &format!("{count} completed downloads"),
+    );
 }
 
 pub(crate) struct FakeTransport;

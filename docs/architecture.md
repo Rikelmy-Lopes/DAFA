@@ -168,6 +168,10 @@ Never log secrets, credentials or a full URL with a query string. Log a redacted
 
 The egui thread owns UI state. The webview owns its platform UI-thread lifecycle and communicates only by messages. Download and filesystem work runs on background workers; results cross back through channels or messages. Only the UI thread touches egui state.
 
+The view model sends every command to one ordered worker, so feedback arrives in intent order. Consecutive speed-limit previews collapse to the newest value before they run. Start, resume, retry and queue-and-start commands enqueue their transfer and return immediately; the transfer itself runs on its own worker, so a long download never delays a toast or another command.
+
+Speed-limit previews are applied in request order: each preview takes a sequence number when it starts and only a newer request may replace it. A preview updates only the speed field, so it cannot overwrite a concurrent configuration save.
+
 Segment transfers are bounded by both `segment_count` and the global download limit. The storage adapter coordinates byte writes so segments do not corrupt the destination. Cancellation is cooperative: workers stop at checkpoints, and the use case decides whether partial data is kept for resume or removed. Shutdown stops new work, waits for or cancels active work, flushes logs and saves configuration atomically.
 
 When the download limit is reached, a start or resume request does not fail. The download joins a first-in, first-out waiting list in request order, and the service starts the next waiting download as soon as an active transfer ends. A raised limit also pumps the waiting list immediately, and the released downloads run on their own workers instead of blocking the settings call. Only an explicit start or resume joins this list, so a download added without starting stays queued until the user starts it.

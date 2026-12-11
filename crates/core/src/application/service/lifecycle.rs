@@ -2,9 +2,10 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, RwLock};
+use std::thread;
 
 use url::Url;
 
@@ -68,6 +69,9 @@ impl DownloadService {
             bandwidth,
             state: Mutex::new(state),
             controls: Mutex::new(BTreeMap::new()),
+            config_updates: Mutex::new(()),
+            speed_requests: AtomicU64::new(0),
+            applied_speed_request: AtomicU64::new(0),
             transfers: Mutex::new(BTreeMap::new()),
             persistence: Mutex::new(()),
             stopping: AtomicBool::new(false),
@@ -128,6 +132,46 @@ impl DownloadService {
     /// Starts a queued download, or queues it when the limit is already in use.
     pub fn start(&self, id: &DownloadId) -> Result<(), ApplicationError> {
         self.request_start(id, PendingAction::Start)
+    }
+
+    /// Requests a start and returns before the transfer runs.
+    ///
+    /// The command layer uses this so one long transfer never delays other
+    /// commands. The detached worker reports failures through the logger and
+    /// the download state instead of through the return value.
+    pub fn start_async(&self, id: &DownloadId) -> Result<(), ApplicationError> {
+        self.request_start_async(id, PendingAction::Start)
+    }
+
+    /// Requests a resume and returns before the transfer runs.
+    pub fn resume_async(&self, id: &DownloadId) -> Result<(), ApplicationError> {
+        self.request_start_async(id, PendingAction::Resume)
+    }
+
+    /// Validates and queues the action now, then pumps on a worker thread.
+    ///
+    /// Reserving the transfer does not wait for a previous transfer to exit,
+    /// so a long pause, resume or start never delays the command worker.
+    fn request_start_async(
+        &self,
+        id: &DownloadId,
+        action: PendingAction,
+    ) -> Result<(), ApplicationError> {
+        if self.stopping() {
+            return Err(ApplicationError::ShuttingDown);
+        }
+        self.enqueue_pending(id, action)?;
+        let worker = self.clone();
+        let spawned = thread::Builder::new()
+            .name(format!("download-request-{}", id.as_str()))
+            .spawn(move || worker.pump());
+        if let Err(error) = spawned {
+            // The worker could not be created; pump inline so the request is
+            // still honoured, even though it may block here.
+            tracing::error!(error = %error, "could not spawn a download request worker");
+            self.pump();
+        }
+        Ok(())
     }
 
     /// Starts a download when a transfer can begin, or queues it for later.
@@ -329,7 +373,7 @@ impl DownloadService {
 mod tests {
     use super::*;
     use crate::application::commands::test_support::{
-        fixture, fixture_with, Fixture, Gate, GateTransport,
+        fixture, fixture_with, wait_for_completion, Fixture, Gate, GateTransport,
     };
     use crate::domain::errors::DomainError;
     use std::thread;
@@ -435,6 +479,27 @@ mod tests {
             fixture_with(Arc::new(GateTransport(gate.clone())), config),
             gate,
         )
+    }
+
+    #[test]
+    fn start_async_returns_while_the_transfer_is_still_running() {
+        let gate = Arc::new(Gate::default());
+        let test = fixture_with(Arc::new(GateTransport(gate.clone())), Config::default());
+        let id = test
+            .service
+            .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
+            .expect("queued");
+
+        // The gate keeps the transfer from finishing. If this call waited for
+        // the transfer it would hang and the test would time out.
+        test.service.start_async(&id).expect("request start");
+        gate.wait_entered(1);
+
+        let running = &test.service.list_downloads().expect("list")[0];
+        assert_eq!(running.state(), DownloadState::Running);
+
+        gate.release();
+        wait_for_completion(&test, 1);
     }
 
     #[test]

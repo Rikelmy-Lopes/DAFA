@@ -1,7 +1,7 @@
 //! Screen state, command dispatch and event polling.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -20,6 +20,9 @@ mod downloads;
 mod settings;
 
 const TOAST_LIFETIME: Duration = Duration::from_secs(4);
+
+/// Command whose queued duplicates are collapsed to the newest slider value.
+const COALESCED_COMMAND_ID: &str = "settings.apply_download_speed";
 
 /// Screens reachable from the top navigation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +94,62 @@ struct CommandOutcome {
     config: Option<Config>,
 }
 
+/// One command queued for the ordered worker.
+struct CommandRequest {
+    command: Box<dyn Command>,
+    success_key: Option<&'static str>,
+    config: Option<Config>,
+}
+
+/// Runs commands in arrival order on one thread.
+///
+/// Consecutive speed-limit requests collapse to the newest value, so dragging
+/// the settings slider never floods the queue.
+fn run_command_worker(
+    dispatcher: Arc<CommandDispatcher>,
+    outcomes: Sender<CommandOutcome>,
+    requests: Receiver<CommandRequest>,
+) {
+    let mut pending = None;
+    loop {
+        let request = match next_request(&requests, &mut pending) {
+            Some(request) => request,
+            None => return,
+        };
+        let result = dispatcher.dispatch_boxed(request.command);
+        let _ = outcomes.send(CommandOutcome {
+            success_key: request.success_key,
+            result,
+            config: request.config,
+        });
+    }
+}
+
+/// Returns the next request, collapsing consecutive speed-limit previews.
+fn next_request(
+    requests: &Receiver<CommandRequest>,
+    pending: &mut Option<CommandRequest>,
+) -> Option<CommandRequest> {
+    let first = match pending.take() {
+        Some(request) => request,
+        None => requests.recv().ok()?,
+    };
+    if first.command.id() != COALESCED_COMMAND_ID {
+        return Some(first);
+    }
+    let mut latest = first;
+    loop {
+        match requests.try_recv() {
+            Ok(next) if next.command.id() == COALESCED_COMMAND_ID => latest = next,
+            Ok(next) => {
+                *pending = Some(next);
+                return Some(latest);
+            }
+            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => return Some(latest),
+        }
+    }
+}
+
 /// Mutable state for the downloads tab.
 struct DownloadsTab {
     downloads: Vec<Download>,
@@ -124,7 +183,6 @@ struct BrowserTab {
 pub struct ViewModel {
     screen: Screen,
     service: Arc<DownloadService>,
-    dispatcher: Arc<CommandDispatcher>,
     catalog: Arc<dyn TranslationProvider>,
     locale: String,
     downloads_tab: DownloadsTab,
@@ -134,11 +192,25 @@ pub struct ViewModel {
     downloads_dir: PathBuf,
     events: Receiver<DomainEvent>,
     outcomes: Receiver<CommandOutcome>,
-    outcome_sender: Sender<CommandOutcome>,
+    command_sender: Sender<CommandRequest>,
     scan_sender: Sender<BrowserMessage>,
     scan_receiver: Receiver<BrowserMessage>,
     toast: Option<Toast>,
     context: egui::Context,
+}
+
+/// Starts the ordered command worker; a spawn failure leaves commands unqueued.
+fn start_command_worker(
+    dispatcher: Arc<CommandDispatcher>,
+    outcomes: Sender<CommandOutcome>,
+    requests: Receiver<CommandRequest>,
+) {
+    let spawned = std::thread::Builder::new()
+        .name("commands".to_owned())
+        .spawn(move || run_command_worker(dispatcher, outcomes, requests));
+    if let Err(error) = spawned {
+        tracing::error!(error = %error, "could not start the command worker");
+    }
 }
 
 impl ViewModel {
@@ -153,6 +225,8 @@ impl ViewModel {
         events: Receiver<DomainEvent>,
     ) -> Self {
         let (outcome_sender, outcomes) = mpsc::channel();
+        let (command_sender, command_receiver) = mpsc::channel();
+        start_command_worker(Arc::clone(&dispatcher), outcome_sender, command_receiver);
         let (scan_sender, scan_receiver) = mpsc::channel();
         let initial = downloads::newest_first(service.list_downloads().unwrap_or_default());
         let speeds = SpeedTracker::new(&initial, service.now());
@@ -184,7 +258,6 @@ impl ViewModel {
         Self {
             screen: Screen::Downloads,
             service,
-            dispatcher,
             catalog,
             locale: config.locale.clone(),
             downloads_tab,
@@ -194,7 +267,7 @@ impl ViewModel {
             downloads_dir,
             events,
             outcomes,
-            outcome_sender,
+            command_sender,
             scan_sender,
             scan_receiver,
             toast: None,
@@ -284,23 +357,21 @@ impl ViewModel {
         }
     }
 
-    /// Queues a command and delivers its outcome on a separate thread.
+    /// Queues a command for the ordered worker.
     fn dispatch(
         &mut self,
         command: Box<dyn Command>,
         success_key: Option<&'static str>,
         config: Option<Config>,
     ) {
-        let dispatcher = self.dispatcher.clone();
-        let sender = self.outcome_sender.clone();
-        std::thread::spawn(move || {
-            let result = dispatcher.dispatch_boxed(command);
-            let _ = sender.send(CommandOutcome {
-                success_key,
-                result,
-                config,
-            });
-        });
+        let request = CommandRequest {
+            command,
+            success_key,
+            config,
+        };
+        if let Err(error) = self.command_sender.send(request) {
+            tracing::error!(error = %error, "could not queue a command");
+        }
     }
 
     /// Shows one transient message.
@@ -337,4 +408,87 @@ pub fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "download".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dafa_core::CommandContext;
+
+    struct LabelCommand(&'static str);
+
+    impl Command for LabelCommand {
+        fn id(&self) -> &'static str {
+            self.0
+        }
+
+        fn execute(&self, _context: &CommandContext) -> Result<(), ApplicationError> {
+            Ok(())
+        }
+    }
+
+    fn request(id: &'static str) -> CommandRequest {
+        labelled(id, None)
+    }
+
+    fn labelled(id: &'static str, success_key: Option<&'static str>) -> CommandRequest {
+        CommandRequest {
+            command: Box::new(LabelCommand(id)),
+            success_key,
+            config: None,
+        }
+    }
+
+    #[test]
+    fn consecutive_speed_previews_collapse_to_the_newest_value() {
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(labelled(COALESCED_COMMAND_ID, Some("first")))
+            .expect("first");
+        sender
+            .send(labelled(COALESCED_COMMAND_ID, Some("second")))
+            .expect("second");
+        sender
+            .send(labelled(COALESCED_COMMAND_ID, Some("third")))
+            .expect("third");
+        sender.send(request("download.pause")).expect("other");
+        drop(sender);
+        let mut pending = None;
+
+        let first = next_request(&receiver, &mut pending).expect("first request");
+        let second = next_request(&receiver, &mut pending).expect("second request");
+        let third = next_request(&receiver, &mut pending);
+
+        assert_eq!(first.command.id(), COALESCED_COMMAND_ID);
+        assert_eq!(first.success_key, Some("third"));
+        assert_eq!(second.command.id(), "download.pause");
+        assert!(
+            third.is_none(),
+            "the receiver is closed after the other command"
+        );
+    }
+
+    #[test]
+    fn commands_keep_their_order_around_a_coalesced_preview() {
+        let (sender, receiver) = mpsc::channel();
+        sender.send(request("download.start")).expect("start");
+        sender
+            .send(request(COALESCED_COMMAND_ID))
+            .expect("first preview");
+        sender
+            .send(request(COALESCED_COMMAND_ID))
+            .expect("second preview");
+        sender.send(request("download.pause")).expect("pause");
+        drop(sender);
+        let mut pending = None;
+
+        let ids: Vec<_> = std::iter::from_fn(|| next_request(&receiver, &mut pending))
+            .map(|request| request.command.id())
+            .collect();
+
+        assert_eq!(
+            ids,
+            vec!["download.start", COALESCED_COMMAND_ID, "download.pause"]
+        );
+    }
 }

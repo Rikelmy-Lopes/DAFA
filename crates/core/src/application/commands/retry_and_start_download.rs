@@ -23,7 +23,7 @@ impl Command for RetryAndStartDownload {
 
     fn execute(&self, context: &CommandContext) -> Result<(), ApplicationError> {
         context.downloads.retry(&self.id)?;
-        context.downloads.start(&self.id)
+        context.downloads.start_async(&self.id)
     }
 }
 
@@ -35,7 +35,7 @@ mod tests {
 
     use super::*;
     use crate::application::commands::start_download::StartDownload;
-    use crate::application::commands::test_support::{fixture, fixture_with};
+    use crate::application::commands::test_support::{fixture, fixture_with, wait_for_state};
     use crate::application::config::Config;
     use crate::application::ports::{
         DownloadTransport, TransferOutcome, TransferRequest, TransportError,
@@ -78,14 +78,12 @@ mod tests {
         StartDownload::new(id.clone())
             .execute(&test.context())
             .expect("first start");
-        assert_eq!(
-            test.service.list_downloads().expect("list")[0].state(),
-            DownloadState::Failed
-        );
+        wait_for_state(&test, &id, DownloadState::Failed);
 
-        RetryAndStartDownload::new(id)
+        RetryAndStartDownload::new(id.clone())
             .execute(&test.context())
             .expect("retry");
+        wait_for_state(&test, &id, DownloadState::Completed);
 
         assert_eq!(
             test.service.list_downloads().expect("list")[0].state(),
