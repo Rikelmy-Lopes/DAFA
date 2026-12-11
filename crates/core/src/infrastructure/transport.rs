@@ -436,7 +436,8 @@ fn metadata_from_headers(headers: &reqwest::header::HeaderMap) -> SourceMetadata
 /// Extracts a file name from a `Content-Disposition` header value.
 ///
 /// The RFC 5987 `filename*` form wins over plain `filename`, which keeps
-/// non-ASCII names intact through percent decoding.
+/// non-ASCII names intact through percent decoding. A `+` is a literal
+/// character here: neither form is form encoding.
 fn content_disposition_file_name(value: &str) -> Option<String> {
     let mut plain = None;
     let mut encoded = None;
@@ -464,7 +465,7 @@ fn content_disposition_file_name(value: &str) -> Option<String> {
     encoded
         .or(plain)
         .filter(|name| !name.trim().is_empty())
-        .map(|name| name.trim().replace('+', " "))
+        .map(|name| name.trim().to_owned())
 }
 
 /// Outcome of reading the size headers of one probe response.
@@ -774,7 +775,7 @@ mod tests {
     }
 
     #[test]
-    fn metadata_decodes_form_encoded_plus_signs_in_the_file_name() {
+    fn metadata_keeps_plus_signs_in_the_file_name() {
         let headers = headers(&[(
             "content-disposition",
             "attachment; filename=\"my+video+file+01.rar\"",
@@ -782,7 +783,20 @@ mod tests {
 
         assert_eq!(
             metadata_from_headers(&headers).file_name,
-            Some("my video file 01.rar".to_owned())
+            Some("my+video+file+01.rar".to_owned())
+        );
+    }
+
+    #[test]
+    fn metadata_keeps_plus_signs_encoded_in_the_filename_star() {
+        let headers = headers(&[(
+            "content-disposition",
+            "attachment; filename*=UTF-8''C%2B%2B.pdf",
+        )]);
+
+        assert_eq!(
+            metadata_from_headers(&headers).file_name,
+            Some("C++.pdf".to_owned())
         );
     }
 

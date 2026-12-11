@@ -69,6 +69,7 @@ fn is_local_host(host: &str) -> bool {
 ///
 /// The last segment is percent-decoded, then reduced to its final path
 /// component so encoded separators such as `%2F` keep the real file name.
+/// A `+` stays literal: a path is not form encoding.
 pub fn suggest_file_name(value: &str) -> String {
     let Ok(url) = Url::parse(value) else {
         return "download".to_owned();
@@ -77,9 +78,6 @@ pub fn suggest_file_name(value: &str) -> String {
         return "download".to_owned();
     };
     let decoded = percent_decode_str(segment).decode_utf8_lossy();
-    // Download pages often form-encode the last segment, where `+` stands for
-    // a space. Decoding it keeps the visible file name readable.
-    let decoded = decoded.replace('+', " ");
     let name = decoded
         .rsplit(['/', '\\'])
         .next()
@@ -166,10 +164,18 @@ mod tests {
     }
 
     #[test]
-    fn form_encoded_plus_signs_become_spaces_in_the_file_name() {
+    fn plus_signs_stay_literal_in_the_path() {
         assert_eq!(
             suggest_file_name("https://example.test/files/my+video+file+01.rar"),
-            "my video file 01.rar"
+            "my+video+file+01.rar"
+        );
+    }
+
+    #[test]
+    fn a_plus_in_a_path_is_not_a_space() {
+        assert_eq!(
+            suggest_file_name("http://127.0.0.1:8000/C++%20Primer.pdf"),
+            "C++ Primer.pdf"
         );
     }
 
