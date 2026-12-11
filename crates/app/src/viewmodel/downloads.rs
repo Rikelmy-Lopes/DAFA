@@ -200,15 +200,13 @@ impl ViewModel {
         }
     }
 
-    /// Probes the source size in the background so the dialog never blocks.
+    /// Probes the source metadata in the background so the dialog never blocks.
     fn request_size_probe(&self, url: String) {
         let service = std::sync::Arc::clone(&self.service);
         let sender = self.scan_sender.clone();
         std::thread::spawn(move || {
             if let Ok(metadata) = service.probe_metadata(&url) {
-                if let Some(size) = metadata.size_bytes {
-                    let _ = sender.send(BrowserMessage::SizeProbed { url, size });
-                }
+                let _ = sender.send(BrowserMessage::SourceProbed { url, metadata });
             }
         });
     }

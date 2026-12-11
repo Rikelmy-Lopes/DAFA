@@ -249,9 +249,9 @@ impl ViewModel {
                 BrowserMessage::DownloadRequested(url) => {
                     self.download_url(url);
                 }
-                BrowserMessage::SizeProbed { url, size } => {
+                BrowserMessage::SourceProbed { url, metadata } => {
                     if let Some(prompt) = self.downloads_tab.pending_download.as_mut() {
-                        prompt.apply_probed_size(&url, size);
+                        prompt.apply_probed_metadata(&url, &metadata);
                     }
                 }
                 BrowserMessage::ManualProbed {

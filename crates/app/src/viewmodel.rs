@@ -48,9 +48,9 @@ pub enum BrowserCommand {
 pub enum BrowserMessage {
     Scan(Vec<DiscoveredFile>),
     DownloadRequested(String),
-    SizeProbed {
+    SourceProbed {
         url: String,
-        size: u64,
+        metadata: SourceMetadata,
     },
     ManualProbed {
         request: u64,

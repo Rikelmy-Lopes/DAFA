@@ -20,6 +20,8 @@ pub struct DownloadPrompt {
     pub size_bytes: Option<u64>,
     /// Directory that will receive the file.
     pub directory: PathBuf,
+    /// True while the stem is the one this prompt derived, so a later probe may replace it.
+    auto_file_name: bool,
 }
 
 impl DownloadPrompt {
@@ -37,6 +39,7 @@ impl DownloadPrompt {
             extension,
             size_bytes,
             directory: downloads_dir.to_path_buf(),
+            auto_file_name: true,
         }
     }
 
@@ -86,6 +89,7 @@ impl DownloadPrompt {
     /// happens when [`Self::destination`] builds the final path.
     pub fn set_file_name(&mut self, value: &str) {
         self.file_name = value.to_owned();
+        self.auto_file_name = false;
     }
 
     /// Replaces the extension, keeping the file stem and directory.
@@ -93,9 +97,27 @@ impl DownloadPrompt {
         self.extension = sanitize_extension(value);
     }
 
-    /// Records a size probed from this prompt's source, ignoring another URL.
-    pub fn apply_probed_size(&mut self, url: &str, size: u64) {
-        if self.url == url {
+    /// Records metadata probed from this prompt's source, ignoring another URL.
+    ///
+    /// A probed name replaces the derived stem only while the user has not
+    /// edited it, so a late response never clobbers typed input.
+    pub fn apply_probed_metadata(&mut self, url: &str, metadata: &SourceMetadata) {
+        if self.url != url {
+            return;
+        }
+        if self.auto_file_name {
+            if let Some(name) = &metadata.file_name {
+                let (file_name, extension) = split_file_name(&sanitize_file_name(name));
+                self.file_name = file_name;
+                self.extension = extension;
+            }
+        }
+        if self.extension.is_empty() {
+            if let Some(extension) = &metadata.extension {
+                self.extension = sanitize_extension(extension);
+            }
+        }
+        if let Some(size) = metadata.size_bytes {
             self.size_bytes = Some(size);
         }
     }
@@ -192,31 +214,78 @@ mod tests {
     }
 
     #[test]
-    fn probed_size_is_applied_to_the_matching_source() {
+    fn probed_metadata_is_applied_to_the_matching_source() {
         let mut prompt = DownloadPrompt::new(
-            "https://example.test/files/archive.rar",
-            "archive.rar",
+            "https://example.test/download",
+            "download",
             None,
             Path::new("C:/Downloads"),
         );
 
-        prompt.apply_probed_size("https://example.test/files/archive.rar", 2048);
+        prompt.apply_probed_metadata(
+            "https://example.test/download",
+            &metadata(Some("QUANTV - JUNHO 2026.rar"), None, Some(45897258)),
+        );
 
-        assert_eq!(prompt.size_bytes, Some(2048));
+        assert_eq!(prompt.file_name, "QUANTV - JUNHO 2026");
+        assert_eq!(prompt.extension, "rar");
+        assert_eq!(prompt.size_bytes, Some(45897258));
     }
 
     #[test]
-    fn probed_size_for_another_source_is_ignored() {
+    fn probed_metadata_keeps_a_name_the_user_typed() {
         let mut prompt = DownloadPrompt::new(
-            "https://example.test/files/archive.rar",
-            "archive.rar",
+            "https://example.test/download",
+            "download",
+            None,
+            Path::new("C:/Downloads"),
+        );
+        prompt.set_file_name("my report");
+
+        prompt.apply_probed_metadata(
+            "https://example.test/download",
+            &metadata(Some("real.rar"), None, None),
+        );
+
+        assert_eq!(prompt.file_name, "my report");
+        assert_eq!(prompt.extension, "");
+    }
+
+    #[test]
+    fn probed_metadata_for_another_source_is_ignored() {
+        let mut prompt = DownloadPrompt::new(
+            "https://example.test/download",
+            "download",
             None,
             Path::new("C:/Downloads"),
         );
 
-        prompt.apply_probed_size("https://example.test/files/other.rar", 2048);
+        prompt.apply_probed_metadata(
+            "https://example.test/other",
+            &metadata(Some("other.rar"), None, Some(2048)),
+        );
 
+        assert_eq!(prompt.file_name, "download");
+        assert_eq!(prompt.extension, "");
         assert_eq!(prompt.size_bytes, None);
+    }
+
+    #[test]
+    fn probed_extension_fills_an_empty_field_without_a_name() {
+        let mut prompt = DownloadPrompt::new(
+            "https://example.test/download",
+            "download",
+            None,
+            Path::new("C:/Downloads"),
+        );
+
+        prompt.apply_probed_metadata(
+            "https://example.test/download",
+            &metadata(None, Some("pdf"), None),
+        );
+
+        assert_eq!(prompt.file_name, "download");
+        assert_eq!(prompt.extension, "pdf");
     }
 
     #[test]
