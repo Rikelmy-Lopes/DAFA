@@ -31,8 +31,9 @@ pub use application::naming::{
 };
 pub use application::ports::{
     BandwidthLimiter, Clock, ConfigRepository, DownloadRepository, DownloadRepositoryError,
-    DownloadStorage, DownloadTransport, FileOpener, IdGenerator, Logger, OpenError, SourceMetadata,
-    StorageError, TransferOutcome, TransferRequest, TranslationProvider, TransportError,
+    DownloadStorage, DownloadTransport, FileOpener, IdGenerator, LoadReport, Logger, OpenError,
+    SourceMetadata, StorageError, TransferOutcome, TransferRequest, TranslationProvider,
+    TransportError,
 };
 pub use application::rate_limiter::{
     nearest_speed_preset_index, speed_preset_index, BandwidthCoordinator, SPEED_PRESETS,

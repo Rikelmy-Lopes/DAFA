@@ -7,10 +7,12 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::application::config::{Config, ConfigError, LogLevel, ThemePreference};
-use crate::application::ports::ConfigRepository;
+use crate::application::ports::{ConfigRepository, LoadReport};
+use crate::infrastructure::backup::quarantine;
 
 const CONFIG_FILE_NAME: &str = "config.json";
 const TEMP_SUFFIX: &str = ".tmp";
+const FILE_LABEL: &str = "configuration";
 
 /// Reads and writes `config.json` atomically.
 pub struct JsonConfigRepository {
@@ -27,23 +29,29 @@ impl JsonConfigRepository {
     pub fn file_path(&self) -> PathBuf {
         self.directory.join(CONFIG_FILE_NAME)
     }
-
-    fn load_value(&self) -> Option<Value> {
-        let text = fs::read_to_string(self.file_path()).ok()?;
-        serde_json::from_str(&text).ok()
-    }
 }
 
 impl ConfigRepository for JsonConfigRepository {
-    fn load(&self) -> Result<Config, ConfigError> {
-        if !self.file_path().exists() {
+    fn load(&self) -> Result<LoadReport<Config>, ConfigError> {
+        let path = self.file_path();
+        if !path.exists() {
             let config = Config::default();
             self.save(&config)?;
-            return Ok(config);
+            return Ok(LoadReport::clean(config));
         }
-        match self.load_value() {
-            Some(value) => Ok(config_from_value(&value)),
-            None => Ok(Config::default()),
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                let warning = format!("could not read configuration; using defaults: {error}");
+                return Ok(LoadReport::with_warning(Config::default(), warning));
+            }
+        };
+        match serde_json::from_str::<Value>(&text) {
+            Ok(value) => Ok(LoadReport::clean(config_from_value(&value))),
+            Err(error) => {
+                let warning = quarantine(&path, FILE_LABEL, &error);
+                Ok(LoadReport::with_warning(Config::default(), warning))
+            }
         }
     }
 
@@ -139,7 +147,7 @@ mod tests {
     fn missing_file_is_created_with_defaults() {
         let (_directory, repository) = repository();
 
-        let config = repository.load().expect("load");
+        let config = repository.load().expect("load").value;
 
         assert_eq!(config, Config::default());
         assert!(repository.file_path().exists());
@@ -159,9 +167,10 @@ mod tests {
         };
 
         repository.save(&config).expect("save");
-        let loaded = repository.load().expect("load");
+        let report = repository.load().expect("load");
 
-        assert_eq!(loaded, config);
+        assert_eq!(report.value, config);
+        assert!(report.warnings.is_empty());
     }
 
     #[test]
@@ -173,7 +182,7 @@ mod tests {
         )
         .expect("write");
 
-        let config = repository.load().expect("load");
+        let config = repository.load().expect("load").value;
 
         assert_eq!(config.locale, "de");
         assert_eq!(config.theme, ThemePreference::System);
@@ -190,7 +199,7 @@ mod tests {
         )
         .expect("write");
 
-        let config = repository.load().expect("load");
+        let config = repository.load().expect("load").value;
 
         assert_eq!(config.download_speed_limit, 0);
     }
@@ -200,7 +209,7 @@ mod tests {
         let (_directory, repository) = repository();
         fs::write(repository.file_path(), r#"{"download_speed_limit":12345}"#).expect("write");
 
-        let config = repository.load().expect("load");
+        let config = repository.load().expect("load").value;
 
         assert_eq!(config.download_speed_limit, 128 * 1024);
     }
@@ -214,17 +223,23 @@ mod tests {
         )
         .expect("write");
 
-        let config = repository.load().expect("load");
+        let config = repository.load().expect("load").value;
 
         assert_eq!(config.download_speed_limit, 100 * 1024 * 1024);
     }
 
     #[test]
-    fn malformed_file_falls_back_to_defaults() {
-        let (_directory, repository) = repository();
+    fn malformed_file_is_backed_up_and_reported() {
+        let (directory, repository) = repository();
         fs::write(repository.file_path(), "not json").expect("write");
 
-        assert_eq!(repository.load().expect("load"), Config::default());
+        let report = repository.load().expect("load");
+
+        assert_eq!(report.value, Config::default());
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains("config.json.bak"));
+        assert!(!repository.file_path().exists());
+        assert!(directory.path().join("config.json.bak").exists());
     }
 
     #[test]
@@ -236,6 +251,9 @@ mod tests {
         )
         .expect("write");
 
-        assert_eq!(repository.load().expect("load"), Config::default());
+        let report = repository.load().expect("load");
+
+        assert_eq!(report.value, Config::default());
+        assert!(report.warnings.is_empty());
     }
 }

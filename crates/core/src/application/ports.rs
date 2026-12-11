@@ -185,6 +185,33 @@ pub trait FileOpener: Send + Sync {
     fn open(&self, path: &Path) -> Result<(), OpenError>;
 }
 
+/// Data recovered from a persisted file, plus problems worth logging.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadReport<T> {
+    /// The data that could be recovered.
+    pub value: T,
+    /// Recoverable problems found while loading.
+    pub warnings: Vec<String>,
+}
+
+impl<T> LoadReport<T> {
+    /// Creates a report without recovery problems.
+    pub fn clean(value: T) -> Self {
+        Self {
+            value,
+            warnings: Vec::new(),
+        }
+    }
+
+    /// Creates a report with one recovery problem.
+    pub fn with_warning(value: T, warning: String) -> Self {
+        Self {
+            value,
+            warnings: vec![warning],
+        }
+    }
+}
+
 /// Download snapshot storage failure.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum DownloadRepositoryError {
@@ -201,8 +228,8 @@ pub enum DownloadRepositoryError {
 
 /// Persistent download list, kept separate from the configuration file.
 pub trait DownloadRepository: Send + Sync {
-    /// Loads every stored download. A missing file is an empty list.
-    fn load(&self) -> Result<Vec<DownloadSnapshot>, DownloadRepositoryError>;
+    /// Loads every recoverable download. A missing file is an empty list.
+    fn load(&self) -> Result<LoadReport<Vec<DownloadSnapshot>>, DownloadRepositoryError>;
     /// Replaces the stored list atomically.
     fn save(&self, downloads: &[DownloadSnapshot]) -> Result<(), DownloadRepositoryError>;
 }
@@ -210,7 +237,7 @@ pub trait DownloadRepository: Send + Sync {
 /// Persistent configuration storage.
 pub trait ConfigRepository: Send + Sync {
     /// Loads configuration, recovering to defaults when the file is malformed.
-    fn load(&self) -> Result<Config, ConfigError>;
+    fn load(&self) -> Result<LoadReport<Config>, ConfigError>;
     /// Saves configuration atomically.
     fn save(&self, config: &Config) -> Result<(), ConfigError>;
 }

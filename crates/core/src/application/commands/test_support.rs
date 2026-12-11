@@ -29,6 +29,7 @@ pub(crate) struct Fixture {
     pub(crate) opener: Arc<RecordingOpener>,
     pub(crate) config: Config,
     pub(crate) transport: Arc<dyn DownloadTransport>,
+    pub(crate) logger: Arc<RecordingLogger>,
 }
 
 pub(crate) fn fixture() -> Fixture {
@@ -69,6 +70,7 @@ fn fixture_full(
     let (sender, receiver) = mpsc::channel();
     let storage = Arc::new(MemoryStorage::default());
     let repository = Arc::new(MemoryDownloadRepository::default());
+    let logger = Arc::new(RecordingLogger::default());
     let service = Arc::new(
         DownloadService::new(
             ServicePorts {
@@ -76,7 +78,7 @@ fn fixture_full(
                 storage: storage.clone(),
                 clock,
                 ids: Arc::new(SequentialIds::default()),
-                logger: Arc::new(NoopLogger),
+                logger: logger.clone(),
                 downloads: repository.clone(),
                 transfer_wait_timeout,
             },
@@ -98,6 +100,7 @@ fn fixture_full(
         opener: Arc::new(RecordingOpener::default()),
         config,
         transport,
+        logger,
     }
 }
 
@@ -315,11 +318,27 @@ impl PartialWriter for MemoryWriter {
 #[derive(Default)]
 pub(crate) struct MemoryDownloadRepository {
     records: Mutex<Vec<DownloadSnapshot>>,
+    warnings: Mutex<Vec<String>>,
+}
+
+impl MemoryDownloadRepository {
+    /// Makes the next load report a recoverable problem.
+    pub(crate) fn warn_on_load(&self, warning: &str) {
+        self.warnings.lock().expect("lock").push(warning.to_owned());
+    }
 }
 
 impl DownloadRepository for MemoryDownloadRepository {
-    fn load(&self) -> Result<Vec<DownloadSnapshot>, DownloadRepositoryError> {
-        Ok(self.records.lock().expect("lock").clone())
+    fn load(
+        &self,
+    ) -> Result<crate::application::ports::LoadReport<Vec<DownloadSnapshot>>, DownloadRepositoryError>
+    {
+        let records = self.records.lock().expect("lock").clone();
+        let warnings = self.warnings.lock().expect("lock").clone();
+        Ok(crate::application::ports::LoadReport {
+            value: records,
+            warnings,
+        })
     }
 
     fn save(&self, downloads: &[DownloadSnapshot]) -> Result<(), DownloadRepositoryError> {
@@ -517,6 +536,35 @@ impl FileOpener for RecordingOpener {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct RecordingLogger {
+    warnings: Mutex<Vec<String>>,
+}
+
+impl RecordingLogger {
+    pub(crate) fn warnings(&self) -> Vec<String> {
+        self.warnings.lock().expect("lock").clone()
+    }
+}
+
+impl Logger for RecordingLogger {
+    fn info(&self, _message: &str) {}
+    fn warn(&self, message: &str) {
+        self.warnings.lock().expect("lock").push(message.to_owned());
+    }
+    fn error(&self, _message: &str) {}
+    fn debug(&self, _message: &str) {}
+    fn download(
+        &self,
+        _level: crate::application::config::LogLevel,
+        _id: &str,
+        _url: &str,
+        _event: &str,
+        _message: &str,
+    ) {
+    }
+}
+
 pub(crate) struct NoopLogger;
 
 impl Logger for NoopLogger {
@@ -541,8 +589,15 @@ pub(crate) struct MemoryConfig {
 }
 
 impl ConfigRepository for MemoryConfig {
-    fn load(&self) -> Result<Config, crate::application::config::ConfigError> {
-        Ok(Config::default())
+    fn load(
+        &self,
+    ) -> Result<
+        crate::application::ports::LoadReport<Config>,
+        crate::application::config::ConfigError,
+    > {
+        Ok(crate::application::ports::LoadReport::clean(
+            Config::default(),
+        ))
     }
 
     fn save(&self, config: &Config) -> Result<(), crate::application::config::ConfigError> {
@@ -570,7 +625,7 @@ impl Fixture {
                     storage: self.storage.clone(),
                     clock: Arc::new(FixedClock),
                     ids: Arc::new(SequentialIds::default()),
-                    logger: Arc::new(NoopLogger),
+                    logger: self.logger.clone(),
                     downloads: self.repository.clone(),
                     transfer_wait_timeout: Duration::from_secs(5),
                 },

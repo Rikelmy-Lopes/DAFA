@@ -37,8 +37,11 @@ impl DownloadService {
             pending: VecDeque::new(),
         };
         match ports.downloads.load() {
-            Ok(records) => {
-                for record in records {
+            Ok(report) => {
+                for warning in &report.warnings {
+                    ports.logger.warn(warning);
+                }
+                for record in report.value {
                     let record = recover_progress(ports.storage.as_ref(), record);
                     match Download::restore(record) {
                         Ok(download) => {
@@ -508,6 +511,19 @@ mod tests {
 
         gate.release();
         worker.join().expect("join").expect("start first");
+    }
+
+    #[test]
+    fn load_warnings_are_logged() {
+        let test = fixture();
+        test.repository.warn_on_load("skipped download record 0");
+
+        let _restarted = test.restarted_service();
+
+        assert_eq!(
+            test.logger.warnings(),
+            vec!["skipped download record 0".to_owned()]
+        );
     }
 
     #[test]

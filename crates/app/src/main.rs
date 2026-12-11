@@ -37,11 +37,11 @@ fn main() {
 fn run() -> Result<(), Box<dyn Error>> {
     let paths = AppPaths::discover()?;
     let repository = Arc::new(JsonConfigRepository::new(paths.config_dir().to_path_buf()));
-    let config = match repository.load() {
-        Ok(config) => config,
+    let (config, config_warnings) = match repository.load() {
+        Ok(report) => (report.value, report.warnings),
         Err(error) => {
             eprintln!("DAFA configuration unavailable, using defaults: {error}");
-            dafa_core::Config::default()
+            (dafa_core::Config::default(), Vec::new())
         }
     };
     let log_guard = match init_logging(&paths, config.log_level) {
@@ -52,6 +52,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     };
     let logger: Arc<dyn Logger> = Arc::new(TracingLogger);
+    for warning in &config_warnings {
+        logger.warn(warning);
+    }
     let catalog = Arc::new(Catalog::embedded()?);
     let settings = Arc::new(SettingsService::new(repository, logger.clone())?);
     let downloads: Arc<dyn DownloadRepository> =

@@ -6,13 +6,16 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use crate::application::ports::{DownloadRepository, DownloadRepositoryError};
+use crate::application::ports::{DownloadRepository, DownloadRepositoryError, LoadReport};
 use crate::domain::download::{DownloadId, DownloadSnapshot, DownloadState};
+use crate::infrastructure::backup::quarantine;
 
 const DOWNLOADS_FILE_NAME: &str = "downloads.json";
 const TEMP_SUFFIX: &str = ".tmp";
-const FILE_VERSION: u32 = 1;
+const FILE_VERSION: u64 = 1;
+const FILE_LABEL: &str = "downloads file";
 
 /// Reads and writes `downloads.json` atomically.
 pub struct JsonDownloadRepository {
@@ -31,9 +34,9 @@ impl JsonDownloadRepository {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 struct DownloadsFile {
-    version: u32,
+    version: u64,
     downloads: Vec<DownloadRecord>,
 }
 
@@ -85,6 +88,24 @@ impl DownloadRecord {
     }
 }
 
+fn recover_records(records: &[Value]) -> LoadReport<Vec<DownloadSnapshot>> {
+    let mut downloads = Vec::with_capacity(records.len());
+    let mut warnings = Vec::new();
+    for (index, record) in records.iter().enumerate() {
+        let recovered = serde_json::from_value::<DownloadRecord>(record.clone())
+            .map_err(|error| error.to_string())
+            .and_then(|record| record.into_snapshot().map_err(|error| error.to_string()));
+        match recovered {
+            Ok(snapshot) => downloads.push(snapshot),
+            Err(reason) => warnings.push(format!("skipped download record {index}: {reason}")),
+        }
+    }
+    LoadReport {
+        value: downloads,
+        warnings,
+    }
+}
+
 fn state_name(state: DownloadState) -> &'static str {
     match state {
         // Queue membership only lives in memory: never write it to disk.
@@ -111,25 +132,33 @@ fn parse_state(value: &str) -> Option<DownloadState> {
 }
 
 impl DownloadRepository for JsonDownloadRepository {
-    fn load(&self) -> Result<Vec<DownloadSnapshot>, DownloadRepositoryError> {
+    fn load(&self) -> Result<LoadReport<Vec<DownloadSnapshot>>, DownloadRepositoryError> {
         let path = self.file_path();
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(LoadReport::clean(Vec::new()));
+            }
             Err(error) => return Err(DownloadRepositoryError::Read(error.to_string())),
         };
-        let file: DownloadsFile = serde_json::from_str(&text)
-            .map_err(|error| DownloadRepositoryError::Malformed(error.to_string()))?;
-        if file.version != FILE_VERSION {
-            return Err(DownloadRepositoryError::Malformed(format!(
-                "unsupported version: {}",
-                file.version
-            )));
+        let value: Value = match serde_json::from_str(&text) {
+            Ok(value) => value,
+            Err(error) => {
+                let warning = quarantine(&path, FILE_LABEL, &error);
+                return Ok(LoadReport::with_warning(Vec::new(), warning));
+            }
+        };
+        let version = value.get("version").and_then(Value::as_u64);
+        if version != Some(FILE_VERSION) {
+            let reason = format!("unsupported version: {:?}", version);
+            let warning = quarantine(&path, FILE_LABEL, &reason);
+            return Ok(LoadReport::with_warning(Vec::new(), warning));
         }
-        file.downloads
-            .into_iter()
-            .map(DownloadRecord::into_snapshot)
-            .collect()
+        let Some(records) = value.get("downloads").and_then(Value::as_array) else {
+            let warning = quarantine(&path, FILE_LABEL, &"missing downloads array");
+            return Ok(LoadReport::with_warning(Vec::new(), warning));
+        };
+        Ok(recover_records(records))
     }
 
     fn save(&self, downloads: &[DownloadSnapshot]) -> Result<(), DownloadRepositoryError> {
@@ -195,7 +224,10 @@ mod tests {
     fn missing_file_loads_an_empty_list() {
         let (_directory, repository) = repository();
 
-        assert!(repository.load().expect("load").is_empty());
+        let report = repository.load().expect("load");
+
+        assert!(report.value.is_empty());
+        assert!(report.warnings.is_empty());
     }
 
     #[test]
@@ -204,9 +236,10 @@ mod tests {
         let expected = vec![snapshot()];
 
         repository.save(&expected).expect("save");
-        let loaded = repository.load().expect("load");
+        let report = repository.load().expect("load");
 
-        assert_eq!(loaded, expected);
+        assert_eq!(report.value, expected);
+        assert!(report.warnings.is_empty());
     }
 
     #[test]
@@ -231,45 +264,68 @@ mod tests {
         )
         .expect("write");
 
-        let loaded = repository.load().expect("load");
+        let report = repository.load().expect("load");
 
-        assert_eq!(loaded[0].state, DownloadState::Paused);
+        assert_eq!(report.value[0].state, DownloadState::Paused);
     }
 
     #[test]
-    fn malformed_file_is_reported() {
-        let (_directory, repository) = repository();
+    fn malformed_file_is_backed_up_and_reported() {
+        let (directory, repository) = repository();
         fs::write(repository.file_path(), "not json").expect("write");
 
-        assert!(matches!(
-            repository.load(),
-            Err(DownloadRepositoryError::Malformed(_))
-        ));
+        let report = repository.load().expect("load");
+
+        assert!(report.value.is_empty());
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains("downloads.json.bak"));
+        assert!(!repository.file_path().exists());
+        assert!(directory.path().join("downloads.json.bak").exists());
     }
 
     #[test]
-    fn unsupported_version_is_reported() {
-        let (_directory, repository) = repository();
+    fn unsupported_version_is_backed_up_and_reported() {
+        let (directory, repository) = repository();
         fs::write(repository.file_path(), r#"{"version":99,"downloads":[]}"#).expect("write");
 
-        assert!(matches!(
-            repository.load(),
-            Err(DownloadRepositoryError::Malformed(_))
-        ));
+        let report = repository.load().expect("load");
+
+        assert!(report.value.is_empty());
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains("unsupported version"));
+        assert!(directory.path().join("downloads.json.bak").exists());
     }
 
     #[test]
-    fn unknown_state_is_reported() {
+    fn valid_records_survive_an_unknown_state() {
         let (_directory, repository) = repository();
         fs::write(
             repository.file_path(),
-            r#"{"version":1,"downloads":[{"id":"dl-1","url":"https://example.test/a.bin","destination":"a.bin","state":"sleeping","downloaded":0}]}"#,
+            r#"{"version":1,"downloads":[{"id":"dl-1","url":"https://example.test/a.bin","destination":"a.bin","state":"sleeping","downloaded":0},{"id":"dl-2","url":"https://example.test/b.bin","destination":"b.bin","state":"paused","downloaded":0}]}"#,
         )
         .expect("write");
 
-        assert!(matches!(
-            repository.load(),
-            Err(DownloadRepositoryError::Malformed(_))
-        ));
+        let report = repository.load().expect("load");
+
+        assert_eq!(report.value.len(), 1);
+        assert_eq!(report.value[0].id.as_str(), "dl-2");
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains("skipped download record 0"));
+    }
+
+    #[test]
+    fn structurally_broken_record_is_skipped() {
+        let (_directory, repository) = repository();
+        fs::write(
+            repository.file_path(),
+            r#"{"version":1,"downloads":[{"id":42},{"id":"dl-2","url":"https://example.test/b.bin","destination":"b.bin","state":"paused","downloaded":0}]}"#,
+        )
+        .expect("write");
+
+        let report = repository.load().expect("load");
+
+        assert_eq!(report.value.len(), 1);
+        assert_eq!(report.value[0].id.as_str(), "dl-2");
+        assert_eq!(report.warnings.len(), 1);
     }
 }
