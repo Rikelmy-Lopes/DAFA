@@ -227,6 +227,25 @@ mod tests {
     }
 
     #[test]
+    fn completed_transfer_keeps_an_unknown_confirmed_extension() {
+        let test = fixture();
+        let id = test
+            .service
+            .queue_download("https://example.test/script", PathBuf::from("script.py"))
+            .expect("queued");
+
+        StartDownload::new(id)
+            .execute(&test.context())
+            .expect("execute");
+
+        let downloads = test.service.list_downloads().expect("list");
+        assert_eq!(
+            downloads[0].destination(),
+            std::path::Path::new("script.py")
+        );
+    }
+
+    #[test]
     fn extension_correction_avoids_a_tracked_destination() {
         let test = fixture();
         let first = test
@@ -239,7 +258,7 @@ mod tests {
 
         let second = test
             .service
-            .queue_download("https://example.test/second", PathBuf::from("file.bin"))
+            .queue_download("https://example.test/second", PathBuf::from("file.img"))
             .expect("second");
         StartDownload::new(second)
             .execute(&test.context())

@@ -46,7 +46,7 @@ mod tests {
         let test = fixture();
         let id = test
             .service
-            .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
+            .queue_download("https://example.test/a.img", PathBuf::from("a.img"))
             .expect("queued");
         StartDownload::new(id.clone())
             .execute(&test.context())

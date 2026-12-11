@@ -48,6 +48,39 @@ impl ProgressThrottle {
     }
 }
 
+/// Detects an extension from the first chunk of a fresh response only.
+///
+/// Magic bytes are meaningful at the start of the file. Sniffing later chunks
+/// of a resumed or multi-chunk transfer would let an inner block masquerade as
+/// the file signature.
+struct ExtensionSniffer {
+    extension: Option<String>,
+    fresh: bool,
+}
+
+impl ExtensionSniffer {
+    fn new(extension: Option<String>, offset: u64) -> Self {
+        Self {
+            extension,
+            fresh: offset == 0,
+        }
+    }
+
+    fn observe(&mut self, chunk: &[u8]) {
+        if !self.fresh {
+            return;
+        }
+        self.fresh = false;
+        if self.extension.is_none() {
+            self.extension = sniff_image_extension(chunk).map(str::to_owned);
+        }
+    }
+
+    fn into_extension(self) -> Option<String> {
+        self.extension
+    }
+}
+
 /// HTTP adapter using one resumable stream.
 pub struct HttpTransport {
     client: reqwest::blocking::Client,
@@ -130,12 +163,13 @@ impl DownloadTransport for HttpTransport {
         };
 
         let total = response_total(response.headers(), offset);
-        let mut extension = response
+        let header_extension = response
             .headers()
             .get(CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .and_then(content_type_extension)
             .map(str::to_owned);
+        let mut sniffer = ExtensionSniffer::new(header_extension, offset);
         let mut buffer = vec![0_u8; CHUNK_SIZE];
         let mut writer = self
             .storage
@@ -155,9 +189,7 @@ impl DownloadTransport for HttpTransport {
             if read == 0 {
                 break;
             }
-            if extension.is_none() {
-                extension = sniff_image_extension(&buffer[..read]).map(str::to_owned);
-            }
+            sniffer.observe(&buffer[..read]);
             let mut written = 0;
             while written < read {
                 let slice = transfer_slice(
@@ -189,7 +221,7 @@ impl DownloadTransport for HttpTransport {
             Ok(TransferOutcome {
                 downloaded: offset,
                 total,
-                extension,
+                extension: sniffer.into_extension(),
             })
         } else {
             Err(TransportError::HttpStatus(status.as_u16()))
@@ -365,6 +397,43 @@ mod tests {
 
         assert!(!text.contains("SECRET123"));
         assert!(!text.contains("/f.bin"));
+    }
+
+    #[test]
+    fn sniffer_uses_magic_bytes_from_the_first_chunk() {
+        let mut sniffer = ExtensionSniffer::new(None, 0);
+
+        sniffer.observe(&[0xFF, 0xD8, 0xFF, 0xE0]);
+
+        assert_eq!(sniffer.into_extension(), Some("jpg".to_owned()));
+    }
+
+    #[test]
+    fn sniffer_ignores_magic_bytes_from_later_chunks() {
+        let mut sniffer = ExtensionSniffer::new(None, 0);
+
+        sniffer.observe(b"random first block");
+        sniffer.observe(b"BMrest of a bitmap header");
+
+        assert_eq!(sniffer.into_extension(), None);
+    }
+
+    #[test]
+    fn sniffer_never_sniffs_a_resumed_response() {
+        let mut sniffer = ExtensionSniffer::new(None, 4096);
+
+        sniffer.observe(&[0xFF, 0xD8, 0xFF, 0xE0]);
+
+        assert_eq!(sniffer.into_extension(), None);
+    }
+
+    #[test]
+    fn sniffer_keeps_an_extension_from_the_content_type() {
+        let mut sniffer = ExtensionSniffer::new(Some("txt".to_owned()), 0);
+
+        sniffer.observe(b"BMrest of a bitmap header");
+
+        assert_eq!(sniffer.into_extension(), Some("txt".to_owned()));
     }
 
     #[test]

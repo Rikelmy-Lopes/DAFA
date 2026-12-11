@@ -6,6 +6,9 @@ use crate::application::scan::filter::FileType;
 use crate::application::scan::scanner::FileScanner;
 use crate::application::scan::url::{last_path_segment, stable_hash};
 
+/// Extension given to scanned images whose source has no file extension.
+pub const PLACEHOLDER_EXTENSION: &str = "img";
+
 /// Scanner for `<img>` and `<source>` elements.
 pub struct ImageScanner;
 
@@ -21,7 +24,10 @@ impl FileScanner for ImageScanner {
         let segment = last_path_segment(url)
             .filter(|segment| *segment != "images")
             .unwrap_or("image");
-        Some(format!("{segment}-{:08x}.img", stable_hash(url.as_str())))
+        Some(format!(
+            "{segment}-{:08x}.{PLACEHOLDER_EXTENSION}",
+            stable_hash(url.as_str())
+        ))
     }
 }
 
