@@ -3,7 +3,7 @@
 use dafa_core::{
     suggest_file_name, CancelDownload, Command, DomainEvent, Download, DownloadId, FileLink,
     OpenDownload, PauseDownload, QueueAndStartDownload, QueueDownload, RemoveDownload,
-    ResumeDownload, RetryDownload, StartDownload,
+    ResumeDownload, RetryAndStartDownload, StartDownload,
 };
 
 use crate::download_prompt::DownloadPrompt;
@@ -169,7 +169,7 @@ impl ViewModel {
             DownloadAction::Pause(id) => Box::new(PauseDownload::new(id)),
             DownloadAction::Resume(id) => Box::new(ResumeDownload::new(id)),
             DownloadAction::Cancel(id) => Box::new(CancelDownload::new(id)),
-            DownloadAction::Retry(id) => Box::new(RetryDownload::new(id)),
+            DownloadAction::Retry(id) => Box::new(RetryAndStartDownload::new(id)),
             DownloadAction::Open(id) => Box::new(OpenDownload::new(id)),
             DownloadAction::Remove(id) => Box::new(RemoveDownload::new(id)),
         };

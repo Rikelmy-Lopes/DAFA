@@ -61,8 +61,6 @@ pub enum BrowserMessage {
 /// Actions available on one download.
 #[derive(Debug, Clone)]
 pub enum DownloadAction {
-    // Reachable through the command layer; not exposed in the row overflow menu.
-    #[allow(dead_code)]
     Start(DownloadId),
     Pause(DownloadId),
     Resume(DownloadId),

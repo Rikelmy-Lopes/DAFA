@@ -8,7 +8,7 @@ pub mod queue_and_start_download;
 pub mod queue_download;
 pub mod remove_download;
 pub mod resume_download;
-pub mod retry_download;
+pub mod retry_and_start_download;
 pub mod save_settings;
 pub mod start_download;
 

@@ -47,6 +47,7 @@
   "downloads.action.cancel": "Cancel",
   "downloads.action.retry": "Retry",
   "downloads.action.remove": "Remove",
+  "downloads.menu.start": "Start this download",
   "downloads.menu.pause_queue": "Remove this download from the queue",
   "downloads.menu.pause": "Pause this download",
   "downloads.menu.resume": "Resume this download",

@@ -118,6 +118,7 @@ mod tests {
             "downloads.action.cancel",
             "downloads.action.retry",
             "downloads.action.remove",
+            "downloads.menu.start",
             "downloads.menu.pause_queue",
             "downloads.menu.pause",
             "downloads.menu.resume",

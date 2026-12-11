@@ -15,7 +15,7 @@ pub use application::commands::queue_and_start_download::QueueAndStartDownload;
 pub use application::commands::queue_download::QueueDownload;
 pub use application::commands::remove_download::RemoveDownload;
 pub use application::commands::resume_download::ResumeDownload;
-pub use application::commands::retry_download::RetryDownload;
+pub use application::commands::retry_and_start_download::RetryAndStartDownload;
 pub use application::commands::save_settings::SaveSettings;
 pub use application::commands::start_download::StartDownload;
 pub use application::commands::{Command, CommandContext};
