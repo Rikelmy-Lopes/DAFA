@@ -27,6 +27,8 @@ pub struct ServicePorts {
     pub storage: Arc<dyn DownloadStorage>,
     /// Timestamp source.
     pub clock: Arc<dyn Clock>,
+    /// Shared bandwidth budget for active transfers.
+    pub bandwidth: Arc<dyn BandwidthLimiter>,
     /// Identifier source.
     pub ids: Arc<dyn IdGenerator>,
     /// Structured logger.

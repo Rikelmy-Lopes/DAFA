@@ -17,11 +17,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dafa_core::{
-    init_logging, AppPaths, Catalog, CommandContext, CommandDispatcher, ConfigRepository,
-    DownloadRepository, DownloadService, DownloadStorage, DownloadTransport, FsStorage,
-    HttpTransport, IdGenerator, JsonConfigRepository, JsonDownloadRepository, Logger, ServicePorts,
-    SettingsService, SystemClock, SystemFileOpener, TracingLogger, TranslationProvider,
-    UuidIdGenerator,
+    init_logging, AppPaths, BandwidthCoordinator, BandwidthLimiter, Catalog, CommandContext,
+    CommandDispatcher, ConfigRepository, DownloadRepository, DownloadService, DownloadStorage,
+    DownloadTransport, FsStorage, HttpTransport, IdGenerator, JsonConfigRepository,
+    JsonDownloadRepository, Logger, ServicePorts, SettingsService, SystemClock, SystemFileOpener,
+    TracingLogger, TranslationProvider, UuidIdGenerator,
 };
 use eframe::egui;
 
@@ -68,11 +68,16 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     let current = settings.current()?;
     let title_locale = current.locale.clone();
+    let bandwidth: Arc<dyn BandwidthLimiter> = Arc::new(BandwidthCoordinator::new(
+        current.download_speed_limit,
+        Arc::clone(&clock),
+    ));
     let service = Arc::new(DownloadService::new(
         ServicePorts {
             transport,
             storage,
             clock,
+            bandwidth,
             ids,
             logger,
             downloads,

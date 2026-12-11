@@ -12,8 +12,6 @@ use url::Url;
 use crate::application::config::{Config, LogLevel};
 use crate::application::errors::ApplicationError;
 use crate::application::events::DomainEvent;
-use crate::application::ports::BandwidthLimiter;
-use crate::application::rate_limiter::BandwidthCoordinator;
 use crate::domain::download::{Download, DownloadId, DownloadState};
 use crate::domain::queue::Queue;
 
@@ -59,10 +57,7 @@ impl DownloadService {
                 .logger
                 .warn(&format!("could not load the download list: {error}")),
         }
-        let bandwidth: Arc<dyn BandwidthLimiter> = Arc::new(BandwidthCoordinator::new(
-            config.download_speed_limit,
-            Arc::clone(&ports.clock),
-        ));
+        let bandwidth = Arc::clone(&ports.bandwidth);
         let inner = Inner {
             ports,
             config: RwLock::new(config),

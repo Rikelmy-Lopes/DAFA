@@ -12,10 +12,11 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::application::config::Config;
 use crate::application::events::DomainEvent;
 use crate::application::ports::{
-    Clock, ConfigRepository, DownloadRepository, DownloadRepositoryError, DownloadStorage,
-    DownloadTransport, FileOpener, IdGenerator, Logger, OpenError, PartialWriter, StorageError,
-    TransferOutcome, TransferRequest, TransportError,
+    BandwidthLimiter, Clock, ConfigRepository, DownloadRepository, DownloadRepositoryError,
+    DownloadStorage, DownloadTransport, FileOpener, IdGenerator, Logger, OpenError, PartialWriter,
+    StorageError, TransferOutcome, TransferRequest, TransportError,
 };
+use crate::application::rate_limiter::BandwidthCoordinator;
 use crate::application::service::{DownloadService, ServicePorts};
 use crate::application::settings::SettingsService;
 use crate::domain::download::{DownloadId, DownloadSnapshot, DownloadState};
@@ -71,12 +72,17 @@ fn fixture_full(
     let storage = Arc::new(MemoryStorage::default());
     let repository = Arc::new(MemoryDownloadRepository::default());
     let logger = Arc::new(RecordingLogger::default());
+    let bandwidth: Arc<dyn BandwidthLimiter> = Arc::new(BandwidthCoordinator::new(
+        config.download_speed_limit,
+        Arc::clone(&clock),
+    ));
     let service = Arc::new(
         DownloadService::new(
             ServicePorts {
                 transport: transport.clone(),
                 storage: storage.clone(),
                 clock,
+                bandwidth,
                 ids: Arc::new(SequentialIds::default()),
                 logger: logger.clone(),
                 downloads: repository.clone(),
@@ -671,6 +677,10 @@ impl Fixture {
                     transport: self.transport.clone(),
                     storage: self.storage.clone(),
                     clock: Arc::new(FixedClock),
+                    bandwidth: Arc::new(BandwidthCoordinator::new(
+                        self.config.download_speed_limit,
+                        Arc::new(FixedClock),
+                    )),
                     ids: Arc::new(SequentialIds::default()),
                     logger: self.logger.clone(),
                     downloads: self.repository.clone(),

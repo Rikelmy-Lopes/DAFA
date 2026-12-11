@@ -1,6 +1,7 @@
 //! Preset speed limits and the shared bandwidth budget for active transfers.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
@@ -66,6 +67,8 @@ pub fn nearest_speed_preset_index(bytes_per_second: u64) -> usize {
 pub struct BandwidthCoordinator {
     state: Mutex<State>,
     available: Condvar,
+    // Lock-free fast path for the unlimited case, where no accounting is needed.
+    limited: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -102,6 +105,7 @@ impl BandwidthCoordinator {
                 clock,
             }),
             available: Condvar::new(),
+            limited: AtomicBool::new(limit > 0),
         }
     }
 
@@ -118,6 +122,7 @@ impl BandwidthCoordinator {
                 state.overrides.remove(download);
             }
         }
+        self.refresh_limited(&state);
         self.refill(&mut state);
         self.available.notify_all();
     }
@@ -144,6 +149,9 @@ impl BandwidthLimiter for BandwidthCoordinator {
     }
 
     fn share(&self, download: &DownloadId) -> u64 {
+        if !self.limited.load(Ordering::Relaxed) {
+            return 0;
+        }
         let state = self.lock();
         if state.active.contains(download) {
             effective_rate(&state, download)
@@ -153,6 +161,9 @@ impl BandwidthLimiter for BandwidthCoordinator {
     }
 
     fn acquire(&self, download: &DownloadId, bytes: u64, cancelled: &dyn Fn() -> bool) -> bool {
+        if !self.limited.load(Ordering::Relaxed) {
+            return !cancelled();
+        }
         let mut state = self.lock();
         // Register on demand so a caller cannot consume bandwidth uncounted.
         let registered = !state.active.contains(download);
@@ -176,6 +187,10 @@ impl BandwidthLimiter for BandwidthCoordinator {
             if rate == 0 {
                 return true;
             }
+            // The caller sized `bytes` from a share that may have shrunk since.
+            // A bucket never holds more than its current rate, so a larger
+            // request would wait forever. Grant at most what can ever refill.
+            let bytes = clamp_to_rate(state.limit, rate, bytes);
             let global_ok = state.limit == 0 || state.global.tokens >= bytes;
             let own_ok = state
                 .per_download
@@ -203,6 +218,7 @@ impl BandwidthLimiter for BandwidthCoordinator {
     fn set_limit(&self, bytes_per_second: u64) {
         let mut state = self.lock();
         state.limit = bytes_per_second;
+        self.refresh_limited(&state);
         self.refill(&mut state);
         self.available.notify_all();
     }
@@ -215,6 +231,12 @@ impl BandwidthCoordinator {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Keeps the lock-free fast path in sync with the configured caps.
+    fn refresh_limited(&self, state: &State) {
+        let limited = state.limit > 0 || !state.overrides.is_empty();
+        self.limited.store(limited, Ordering::Relaxed);
+    }
+
     /// Adds elapsed time to every bucket, rescaling shares when the active
     /// count or the global cap changed since the previous refill.
     fn refill(&self, state: &mut State) {
@@ -223,6 +245,11 @@ impl BandwidthCoordinator {
             .duration_since(state.last_refill)
             .unwrap_or(Duration::ZERO);
         state.last_refill = now;
+
+        if state.limit == 0 && state.overrides.is_empty() {
+            state.global.tokens = u64::MAX;
+            return;
+        }
 
         if state.limit == 0 {
             state.global.tokens = u64::MAX;
@@ -277,6 +304,12 @@ fn effective_rate(state: &State, download: &DownloadId) -> u64 {
     effective_rate_with_active(state, download, state.active.len().max(1))
 }
 
+/// Caps a request at the largest amount the buckets can ever refill.
+fn clamp_to_rate(limit: u64, rate: u64, bytes: u64) -> u64 {
+    let global = if limit == 0 { u64::MAX } else { limit };
+    bytes.min(rate).min(global)
+}
+
 fn effective_rate_with_active(state: &State, download: &DownloadId, active_count: usize) -> u64 {
     if let Some(limit) = state
         .overrides
@@ -296,6 +329,9 @@ fn effective_rate_with_active(state: &State, download: &DownloadId, active_count
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::thread;
+
     use super::*;
 
     struct ManualClock {
@@ -467,6 +503,50 @@ mod tests {
 
         assert_eq!(coordinator.share(&id("dl-2")), 0);
         assert_eq!(coordinator.share(&id("dl-1")), 1000);
+    }
+
+    #[test]
+    fn a_slice_sized_before_a_new_share_is_clamped_to_the_current_rate() {
+        let clock = Arc::new(ManualClock::new());
+        let coordinator = coordinator(128 * 1024, Arc::clone(&clock));
+        for index in 1..=9 {
+            coordinator.begin(&id(&format!("dl-{index}")));
+        }
+        let download = id("dl-1");
+        let slice = coordinator.share(&download);
+        assert!(slice > 0);
+
+        // A tenth transfer lowers the share below the already chosen slice.
+        coordinator.begin(&id("dl-10"));
+        clock.advance(Duration::from_secs(2));
+
+        let (sender, receiver) = mpsc::channel();
+        let worker = Arc::clone(&coordinator);
+        let handle = thread::spawn(move || {
+            let granted = worker.acquire(&download, slice, &never_cancelled());
+            sender.send(granted).ok();
+        });
+
+        assert!(matches!(
+            receiver.recv_timeout(Duration::from_secs(5)),
+            Ok(true)
+        ));
+        handle.join().expect("acquire thread");
+    }
+
+    #[test]
+    fn switching_from_unlimited_to_limited_starts_accounting() {
+        let clock = Arc::new(ManualClock::new());
+        let coordinator = coordinator(0, Arc::clone(&clock));
+        coordinator.begin(&id("dl-1"));
+        assert!(coordinator.acquire(&id("dl-1"), 64 * 1024, &never_cancelled()));
+
+        coordinator.set_limit(1000);
+        clock.advance(Duration::from_secs(1));
+        tick(&coordinator, &id("dl-1"));
+
+        assert_eq!(download_tokens(&coordinator, &id("dl-1")), 1000);
+        assert!(!coordinator.acquire(&id("dl-1"), 1001, &immediately_cancelled()));
     }
 
     #[test]
