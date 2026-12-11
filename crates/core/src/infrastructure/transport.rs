@@ -59,18 +59,14 @@ impl HttpTransport {
     pub fn new(storage: Arc<dyn DownloadStorage>) -> Result<Self, TransportError> {
         let client = reqwest::blocking::Client::builder()
             .build()
-            .map_err(|error| TransportError::Network(error.to_string()))?;
+            .map_err(network_failure)?;
         Ok(Self { client, storage })
     }
 }
 
 impl DownloadTransport for HttpTransport {
     fn probe_metadata(&self, url: &str) -> Result<SourceMetadata, TransportError> {
-        let head = self
-            .client
-            .head(url)
-            .send()
-            .map_err(|error| TransportError::Network(error.to_string()))?;
+        let head = self.client.head(url).send().map_err(network_failure)?;
         let head_metadata = metadata_from_headers(head.headers());
         match classify_probe(head.status(), head.headers()) {
             ProbeResponse::Size(size) => return Ok(head_metadata.with_size(Some(size))),
@@ -85,7 +81,7 @@ impl DownloadTransport for HttpTransport {
             .get(url)
             .header(RANGE, "bytes=0-0")
             .send()
-            .map_err(|error| TransportError::Network(error.to_string()))?;
+            .map_err(network_failure)?;
         let ranged_metadata = metadata_from_headers(ranged.headers());
         match classify_probe(ranged.status(), ranged.headers()) {
             ProbeResponse::Size(size) => Ok(ranged_metadata.with_size(Some(size))),
@@ -110,9 +106,7 @@ impl DownloadTransport for HttpTransport {
         if existing > 0 {
             builder = builder.header(RANGE, format!("bytes={existing}-"));
         }
-        let mut response = builder
-            .send()
-            .map_err(|error| TransportError::Network(error.to_string()))?;
+        let mut response = builder.send().map_err(network_failure)?;
         let status = response.status();
         if status == StatusCode::RANGE_NOT_SATISFIABLE && existing > 0 {
             self.storage
@@ -234,6 +228,15 @@ fn transport_storage(error: crate::application::ports::StorageError) -> Transpor
     TransportError::Network(error.to_string())
 }
 
+/// Maps a request failure to a transport error without leaking the request URL.
+///
+/// `reqwest` embeds the full URL, query string included, in its error text.
+/// Dropping the URL keeps credentials and tokens out of logs, UI and the
+/// persisted download list.
+fn network_failure(error: reqwest::Error) -> TransportError {
+    TransportError::Network(error.without_url().to_string())
+}
+
 fn response_total(headers: &reqwest::header::HeaderMap, offset: u64) -> Option<u64> {
     if let Some(value) = headers
         .get(CONTENT_RANGE)
@@ -344,6 +347,24 @@ mod tests {
     #[test]
     fn malformed_content_range_is_ignored() {
         assert_eq!(parse_content_range_total("bytes 0-99/*"), None);
+    }
+
+    #[test]
+    fn network_failure_omits_the_url_and_secrets() {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("client");
+        // Port 0 has no listener, so the request fails before any transfer.
+        let error = client
+            .get("http://127.0.0.1:0/f.bin?token=SECRET123")
+            .send()
+            .expect_err("connection must fail");
+
+        let text = network_failure(error).to_string();
+
+        assert!(!text.contains("SECRET123"));
+        assert!(!text.contains("/f.bin"));
     }
 
     #[test]
