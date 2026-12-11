@@ -274,7 +274,7 @@ impl DownloadService {
         match result {
             Ok(outcome) => {
                 let destination =
-                    self.publish_extension(&request.destination, outcome.extension.as_deref());
+                    self.publish_extension(&outcome.destination, outcome.extension.as_deref());
                 self.finish_completed(
                     id,
                     &destination,
@@ -481,7 +481,7 @@ mod tests {
     impl DownloadTransport for OverreportingTransport {
         fn download(
             &self,
-            _request: &TransferRequest,
+            request: &TransferRequest,
             on_progress: &mut dyn FnMut(u64, Option<u64>),
             _cancelled: &dyn Fn() -> bool,
         ) -> Result<TransferOutcome, TransportError> {
@@ -490,6 +490,7 @@ mod tests {
                 downloaded: 12,
                 total: Some(10),
                 extension: Some("jpg".to_owned()),
+                destination: request.destination.clone(),
             })
         }
     }

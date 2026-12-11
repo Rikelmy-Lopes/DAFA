@@ -109,7 +109,7 @@ pub(crate) struct FakeTransport;
 impl DownloadTransport for FakeTransport {
     fn download(
         &self,
-        _request: &TransferRequest,
+        request: &TransferRequest,
         on_progress: &mut dyn FnMut(u64, Option<u64>),
         cancelled: &dyn Fn() -> bool,
     ) -> Result<TransferOutcome, TransportError> {
@@ -122,6 +122,7 @@ impl DownloadTransport for FakeTransport {
             downloaded: 10,
             total: Some(10),
             extension: Some("jpg".to_owned()),
+            destination: request.destination.clone(),
         })
     }
 }
@@ -140,7 +141,7 @@ impl GatedTransport {
 impl DownloadTransport for GatedTransport {
     fn download(
         &self,
-        _request: &TransferRequest,
+        request: &TransferRequest,
         on_progress: &mut dyn FnMut(u64, Option<u64>),
         cancelled: &dyn Fn() -> bool,
     ) -> Result<TransferOutcome, TransportError> {
@@ -154,6 +155,7 @@ impl DownloadTransport for GatedTransport {
             downloaded: 10,
             total: Some(10),
             extension: Some("jpg".to_owned()),
+            destination: request.destination.clone(),
         })
     }
 }
@@ -209,7 +211,7 @@ pub(crate) struct GateTransport(pub(crate) Arc<Gate>);
 impl DownloadTransport for GateTransport {
     fn download(
         &self,
-        _request: &TransferRequest,
+        request: &TransferRequest,
         on_progress: &mut dyn FnMut(u64, Option<u64>),
         cancelled: &dyn Fn() -> bool,
     ) -> Result<TransferOutcome, TransportError> {
@@ -222,6 +224,7 @@ impl DownloadTransport for GateTransport {
             downloaded: 10,
             total: Some(10),
             extension: Some("jpg".to_owned()),
+            destination: request.destination.clone(),
         })
     }
 }
@@ -262,6 +265,7 @@ impl DownloadTransport for SequenceTransport {
             downloaded: 10,
             total: Some(10),
             extension: Some("jpg".to_owned()),
+            destination: request.destination.clone(),
         })
     }
 }
@@ -274,7 +278,7 @@ pub(crate) struct PanicOnceTransport {
 impl DownloadTransport for PanicOnceTransport {
     fn download(
         &self,
-        _request: &TransferRequest,
+        request: &TransferRequest,
         on_progress: &mut dyn FnMut(u64, Option<u64>),
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<TransferOutcome, TransportError> {
@@ -286,6 +290,7 @@ impl DownloadTransport for PanicOnceTransport {
             downloaded: 10,
             total: Some(10),
             extension: Some("jpg".to_owned()),
+            destination: request.destination.clone(),
         })
     }
 }
@@ -397,13 +402,14 @@ impl DownloadStorage for MemoryStorage {
         Ok(())
     }
 
-    fn finalize(&self, destination: &Path) -> Result<(), StorageError> {
+    fn finalize(&self, destination: &Path) -> Result<PathBuf, StorageError> {
         self.validators.lock().expect("lock").remove(destination);
-        self.files
-            .lock()
-            .expect("lock")
-            .insert(destination.to_path_buf());
-        Ok(())
+        let mut files = self.files.lock().expect("lock");
+        let target = crate::application::naming::unique_path(destination, |candidate| {
+            !files.contains(candidate)
+        });
+        files.insert(target.clone());
+        Ok(target)
     }
 
     fn unique_destination(
@@ -491,7 +497,7 @@ impl CompletionTransport {
 impl DownloadTransport for CompletionTransport {
     fn download(
         &self,
-        _request: &TransferRequest,
+        request: &TransferRequest,
         on_progress: &mut dyn FnMut(u64, Option<u64>),
         _cancelled: &dyn Fn() -> bool,
     ) -> Result<TransferOutcome, TransportError> {
@@ -501,6 +507,7 @@ impl DownloadTransport for CompletionTransport {
             downloaded: 10,
             total: Some(10),
             extension: Some("jpg".to_owned()),
+            destination: request.destination.clone(),
         })
     }
 }

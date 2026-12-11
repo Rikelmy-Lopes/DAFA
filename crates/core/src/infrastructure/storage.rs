@@ -119,14 +119,18 @@ impl DownloadStorage for FsStorage {
         }
     }
 
-    fn finalize(&self, destination: &Path) -> Result<(), StorageError> {
+    fn finalize(&self, destination: &Path) -> Result<PathBuf, StorageError> {
         let partial = Self::partial_path(destination)?;
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent).map_err(|error| StorageError::Io(error.to_string()))?;
         }
         Self::remove_file(&Self::validator_path(destination)?)?;
-        fs::rename(partial, destination).map_err(|error| StorageError::Io(error.to_string()))?;
-        Ok(())
+        // A file created after the queue check must survive: publish beside it
+        // under the next free name instead of replacing it.
+        let target =
+            crate::application::naming::unique_path(destination, |candidate| !candidate.exists());
+        fs::rename(&partial, &target).map_err(|error| StorageError::Io(error.to_string()))?;
+        Ok(target)
     }
 
     fn discard(&self, destination: &Path) -> Result<(), StorageError> {
@@ -187,6 +191,21 @@ mod tests {
         assert!(!FsStorage::partial_path(&destination)
             .expect("partial")
             .exists());
+    }
+
+    #[test]
+    fn finalize_does_not_replace_a_file_created_after_the_queue_check() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("file.bin");
+        let storage = FsStorage;
+        append(&storage, &destination, b"server");
+        fs::write(&destination, b"user").expect("write existing");
+
+        let published = storage.finalize(&destination).expect("finalize");
+
+        assert_eq!(published, directory.path().join("file-1.bin"));
+        assert_eq!(fs::read(&destination).expect("read existing"), b"user");
+        assert_eq!(fs::read(&published).expect("read published"), b"server");
     }
 
     #[test]

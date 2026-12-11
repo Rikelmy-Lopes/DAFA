@@ -163,13 +163,15 @@ impl DownloadTransport for HttpTransport {
                 ));
             }
             if resume_is_complete(response.headers(), existing) {
-                self.storage
+                let destination = self
+                    .storage
                     .finalize(&request.destination)
                     .map_err(transport_storage)?;
                 return Ok(TransferOutcome {
                     downloaded: existing,
                     total: Some(existing),
                     extension: None,
+                    destination,
                 });
             }
             self.storage
@@ -278,13 +280,15 @@ impl DownloadTransport for HttpTransport {
             }
         }
         if status.is_success() {
-            self.storage
+            let destination = self
+                .storage
                 .finalize(&request.destination)
                 .map_err(transport_storage)?;
             Ok(TransferOutcome {
                 downloaded: offset,
                 total,
                 extension: sniffer.into_extension(),
+                destination,
             })
         } else {
             Err(TransportError::HttpStatus(status.as_u16()))

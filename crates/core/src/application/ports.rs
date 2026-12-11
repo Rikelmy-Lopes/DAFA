@@ -139,6 +139,8 @@ pub struct TransferOutcome {
     pub total: Option<u64>,
     /// Extension inferred from the response content type or file signature.
     pub extension: Option<String>,
+    /// Path actually published, which can differ when the requested path was taken.
+    pub destination: PathBuf,
 }
 
 /// Open handle that appends to a partial file without reopening it.
@@ -165,8 +167,8 @@ pub trait DownloadStorage: Send + Sync {
         destination: &Path,
         validator: Option<&str>,
     ) -> Result<(), StorageError>;
-    /// Publishes the partial file at the destination path.
-    fn finalize(&self, destination: &Path) -> Result<(), StorageError>;
+    /// Publishes the partial file without replacing an existing file, returning the path used.
+    fn finalize(&self, destination: &Path) -> Result<PathBuf, StorageError>;
     /// Deletes the partial file and any published destination.
     fn discard(&self, destination: &Path) -> Result<(), StorageError>;
     /// Returns a destination that is free on disk and not listed in `reserved`.
