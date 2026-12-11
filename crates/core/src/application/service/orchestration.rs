@@ -33,7 +33,7 @@ impl DownloadService {
         id: &DownloadId,
         action: PendingAction,
     ) -> Result<Option<StartedTransfer>, ApplicationError> {
-        {
+        let (destination, total) = {
             let state = self.state()?;
             if self.stopping() {
                 return Err(ApplicationError::ShuttingDown);
@@ -46,7 +46,13 @@ impl DownloadService {
             if !has_capacity(&state) {
                 return Ok(None);
             }
-        }
+            (download.destination().to_path_buf(), download.total())
+        };
+        // The partial file is the only authoritative source of progress: the
+        // saved value is stale when the file was deleted between runs. Read it
+        // when the transfer begins, never at startup.
+        let present = self.inner.ports.storage.existing_len(&destination)?;
+        let present = total.map_or(present, |limit| present.min(limit));
         let slot = self.idle_transfer_slot(id)?;
         let control = Arc::new(TransferControl::new());
         let now = self.now();
@@ -69,6 +75,7 @@ impl DownloadService {
                 PendingAction::Start => download.start()?,
                 PendingAction::Resume => download.resume()?,
             }
+            download.reset_progress(present)?;
             download.begin_timing(now);
             // Register and activate together so pause cannot observe a running
             // download without a cancellation flag.
@@ -240,7 +247,12 @@ impl DownloadService {
         let result = self.inner.ports.transport.download(
             &request,
             &mut |downloaded, total| {
-                let _ = self.record_progress(id, downloaded, total);
+                if let Err(error) = self.record_progress(id, downloaded, total) {
+                    self.inner.ports.logger.warn(&format!(
+                        "could not record progress for {}: {error}",
+                        id.as_str()
+                    ));
+                }
             },
             &cancelled,
         );
@@ -467,12 +479,12 @@ impl DownloadService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::application::commands::test_support::fixture_with;
+    use crate::application::commands::test_support::{fixture_with, FailingTransport};
     use crate::application::config::Config;
     use crate::application::ports::{
         DownloadTransport, TransferOutcome, TransferRequest, TransportError,
     };
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     /// Reports more bytes than the declared total, as a misbehaving server may.
@@ -493,6 +505,32 @@ mod tests {
                 destination: request.destination.clone(),
             })
         }
+    }
+
+    #[test]
+    fn begin_resets_progress_to_the_partial_file_length() {
+        let test = fixture_with(Arc::new(FailingTransport), Config::default());
+        let id = test
+            .service
+            .queue_download("https://example.test/a.jpg", PathBuf::from("a.jpg"))
+            .expect("queued");
+        test.storage.set_existing_len(Path::new("a.jpg"), 4);
+        {
+            let mut state = test.service.state().expect("state");
+            let download = state.downloads.get_mut(&id).expect("download");
+            download.pause().expect("pause");
+            download
+                .record_progress(9, Some(10))
+                .expect("saved progress");
+        }
+
+        test.service
+            .begin(&id, PendingAction::Resume)
+            .expect("begin")
+            .expect("reserved");
+
+        let download = &test.service.list_downloads().expect("list")[0];
+        assert_eq!(download.downloaded(), 4);
     }
 
     #[test]

@@ -1,31 +1,10 @@
 //! Queue ordering, capacity and state guards shared by the service use cases.
 
 use crate::application::errors::ApplicationError;
-use crate::application::ports::DownloadStorage;
-use crate::domain::download::{Download, DownloadId, DownloadSnapshot, DownloadState};
+use crate::domain::download::{Download, DownloadId, DownloadState};
 use crate::domain::errors::DomainError;
 
 use super::model::{PendingAction, ServiceState};
-
-/// Refreshes the saved progress from the partial file left by a previous run.
-pub(super) fn recover_progress(
-    storage: &dyn DownloadStorage,
-    mut snapshot: DownloadSnapshot,
-) -> DownloadSnapshot {
-    if !matches!(
-        snapshot.state,
-        DownloadState::Running | DownloadState::Paused
-    ) {
-        return snapshot;
-    }
-    if let Ok(present) = storage.existing_len(&snapshot.destination) {
-        snapshot.downloaded = snapshot.downloaded.max(present);
-        if let Some(total) = snapshot.total {
-            snapshot.downloaded = snapshot.downloaded.min(total);
-        }
-    }
-    snapshot
-}
 
 /// Returns downloads in queue order, followed by any that left the queue.
 pub(super) fn ordered_downloads(state: &ServiceState) -> Vec<&Download> {

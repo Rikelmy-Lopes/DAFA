@@ -323,6 +323,24 @@ impl Download {
         Ok(())
     }
 
+    /// Replaces the recorded progress with a value read from the partial file.
+    ///
+    /// Unlike [`Download::record_progress`], the new value may be smaller: the
+    /// bytes on disk are authoritative, so a deleted partial file resets the
+    /// progress before the transfer restarts from zero.
+    pub fn reset_progress(&mut self, downloaded: u64) -> Result<(), DomainError> {
+        if let Some(total) = self.total {
+            if downloaded > total {
+                return Err(DomainError::InvalidProgress {
+                    downloaded,
+                    total: Some(total),
+                });
+            }
+        }
+        self.downloaded = downloaded;
+        Ok(())
+    }
+
     /// Returns true when the download can be removed from the queue.
     pub fn can_remove(&self) -> bool {
         self.state != DownloadState::Running
@@ -414,6 +432,28 @@ mod tests {
         assert!(download.record_progress(21, Some(20)).is_err());
         assert_eq!(download.downloaded(), 10);
         assert_eq!(download.total(), Some(20));
+    }
+
+    #[test]
+    fn reset_progress_can_lower_the_recorded_value() {
+        let mut download = download();
+        download.start().expect("start");
+        download.record_progress(8, Some(20)).expect("progress");
+
+        download.reset_progress(3).expect("reset");
+
+        assert_eq!(download.downloaded(), 3);
+        assert_eq!(download.total(), Some(20));
+    }
+
+    #[test]
+    fn reset_progress_rejects_more_than_the_total() {
+        let mut download = download();
+        download.start().expect("start");
+        download.record_progress(8, Some(20)).expect("progress");
+
+        assert!(download.reset_progress(21).is_err());
+        assert_eq!(download.downloaded(), 8);
     }
 
     #[test]

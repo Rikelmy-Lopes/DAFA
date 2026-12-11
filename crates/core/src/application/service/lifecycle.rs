@@ -15,7 +15,7 @@ use crate::application::events::DomainEvent;
 use crate::domain::download::{Download, DownloadId, DownloadState};
 use crate::domain::queue::Queue;
 
-use super::helpers::{ensure_expected_state, ordered_downloads, recover_progress};
+use super::helpers::{ensure_expected_state, ordered_downloads};
 use super::model::{
     DownloadService, Inner, PendingAction, PendingStart, ServicePorts, ServiceState,
 };
@@ -41,7 +41,6 @@ impl DownloadService {
                     ports.logger.warn(warning);
                 }
                 for record in report.value {
-                    let record = recover_progress(ports.storage.as_ref(), record);
                     match Download::restore(record) {
                         Ok(download) => {
                             state.queue.enqueue(download.id().clone());
@@ -368,7 +367,7 @@ impl DownloadService {
 mod tests {
     use super::*;
     use crate::application::commands::test_support::{
-        fixture, fixture_with, wait_for_completion, Fixture, Gate, GateTransport,
+        fixture, fixture_with, wait_for_completion, wait_until, Fixture, Gate, GateTransport,
     };
     use crate::domain::errors::DomainError;
     use std::thread;
@@ -428,6 +427,97 @@ mod tests {
         assert_eq!(downloads.len(), 1);
         assert_eq!(downloads[0].id(), &id);
         assert_eq!(downloads[0].state(), DownloadState::Paused);
+    }
+
+    #[test]
+    fn restart_keeps_saved_progress_until_the_user_resumes() {
+        let test = fixture();
+        test.repository
+            .seed(vec![crate::domain::download::DownloadSnapshot {
+                id: DownloadId::new("dl-1").expect("valid id"),
+                url: "https://example.test/a.bin".to_owned(),
+                destination: PathBuf::from("a.bin"),
+                state: DownloadState::Paused,
+                downloaded: 6,
+                total: Some(10),
+                last_error: None,
+                elapsed: Duration::ZERO,
+            }]);
+
+        let restarted = test.restarted_service();
+        let downloads = restarted.list_downloads().expect("list");
+
+        assert_eq!(downloads[0].downloaded(), 6);
+    }
+
+    #[test]
+    fn resume_resets_progress_from_the_partial_file() {
+        let gate = Arc::new(Gate::default());
+        let test = fixture_with(Arc::new(GateTransport(gate.clone())), Config::default());
+        let destination = PathBuf::from("a.bin");
+        test.storage.set_existing_len(&destination, 4);
+        test.repository
+            .seed(vec![crate::domain::download::DownloadSnapshot {
+                id: DownloadId::new("dl-1").expect("valid id"),
+                url: "https://example.test/a.bin".to_owned(),
+                destination,
+                state: DownloadState::Paused,
+                downloaded: 9,
+                total: Some(10),
+                last_error: None,
+                elapsed: Duration::ZERO,
+            }]);
+        let restarted = test.restarted_service();
+        let id = DownloadId::new("dl-1").expect("valid id");
+
+        let service = restarted.clone();
+        let worker_id = id.clone();
+        let worker = thread::spawn(move || service.resume(&worker_id));
+        gate.wait_entered(1);
+
+        let downloads = restarted.list_downloads().expect("list");
+        assert_eq!(downloads[0].downloaded(), 4);
+
+        gate.release();
+        worker.join().expect("join").expect("resume");
+        let download = &restarted.list_downloads().expect("list")[0];
+        assert_eq!(download.state(), DownloadState::Completed);
+    }
+
+    #[test]
+    fn async_resume_resets_progress_from_the_deleted_partial_file() {
+        let test = fixture();
+        test.repository
+            .seed(vec![crate::domain::download::DownloadSnapshot {
+                id: DownloadId::new("dl-1").expect("valid id"),
+                url: "https://example.test/a.bin".to_owned(),
+                destination: PathBuf::from("a.bin"),
+                state: DownloadState::Paused,
+                downloaded: 9,
+                total: Some(10),
+                last_error: None,
+                elapsed: Duration::ZERO,
+            }]);
+        let restarted = test.restarted_service();
+        let id = DownloadId::new("dl-1").expect("valid id");
+
+        restarted.resume_async(&id).expect("resume");
+        wait_until(
+            || {
+                restarted
+                    .list_downloads()
+                    .expect("list")
+                    .first()
+                    .is_some_and(|download| download.state() == DownloadState::Completed)
+            },
+            "the resume to complete",
+        );
+
+        assert!(
+            test.logger.warnings().is_empty(),
+            "unexpected warnings: {:?}",
+            test.logger.warnings()
+        );
     }
 
     #[test]

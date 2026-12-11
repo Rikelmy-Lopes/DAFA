@@ -377,6 +377,11 @@ impl MemoryDownloadRepository {
     pub(crate) fn warn_on_load(&self, warning: &str) {
         self.warnings.lock().expect("lock").push(warning.to_owned());
     }
+
+    /// Replaces the persisted records, simulating a saved state from a previous run.
+    pub(crate) fn seed(&self, records: Vec<DownloadSnapshot>) {
+        *self.records.lock().expect("lock") = records;
+    }
 }
 
 impl DownloadRepository for MemoryDownloadRepository {
@@ -403,12 +408,28 @@ pub(crate) struct MemoryStorage {
     pub(crate) discarded: Mutex<Vec<PathBuf>>,
     pub(crate) renamed: Mutex<Vec<(PathBuf, PathBuf)>>,
     files: Mutex<HashSet<PathBuf>>,
+    lengths: Mutex<HashMap<PathBuf, u64>>,
     validators: Mutex<HashMap<PathBuf, String>>,
 }
 
+impl MemoryStorage {
+    /// Records the size of the partial file for a destination.
+    pub(crate) fn set_existing_len(&self, destination: &Path, len: u64) {
+        self.lengths
+            .lock()
+            .expect("lock")
+            .insert(destination.to_path_buf(), len);
+    }
+}
+
 impl DownloadStorage for MemoryStorage {
-    fn existing_len(&self, _destination: &Path) -> Result<u64, StorageError> {
-        Ok(0)
+    fn existing_len(&self, destination: &Path) -> Result<u64, StorageError> {
+        Ok(*self
+            .lengths
+            .lock()
+            .expect("lock")
+            .get(destination)
+            .unwrap_or(&0))
     }
 
     fn reset(&self, destination: &Path) -> Result<(), StorageError> {
