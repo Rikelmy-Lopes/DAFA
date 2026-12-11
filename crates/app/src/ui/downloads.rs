@@ -202,6 +202,23 @@ fn menu_items(
     id: &DownloadId,
 ) -> Vec<(RowIcon, &'static str, DownloadAction)> {
     match state {
+        DownloadState::Added => vec![
+            (
+                RowIcon::Play,
+                "downloads.menu.start",
+                DownloadAction::Start(id.clone()),
+            ),
+            (
+                RowIcon::Cancel,
+                "downloads.menu.cancel",
+                DownloadAction::Cancel(id.clone()),
+            ),
+            (
+                RowIcon::Remove,
+                "downloads.menu.remove",
+                DownloadAction::Remove(id.clone()),
+            ),
+        ],
         DownloadState::Queued => vec![
             (
                 RowIcon::Play,

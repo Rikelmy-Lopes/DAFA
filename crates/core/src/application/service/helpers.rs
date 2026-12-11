@@ -41,12 +41,21 @@ pub(super) fn expected_state(action: PendingAction) -> DownloadState {
 }
 
 /// Rejects a pending action whose download is no longer in the expected state.
+///
+/// A start may run on a queued download or on an added one that has never been
+/// queued, so both states are accepted for the start action.
 pub(super) fn ensure_expected_state(
     id: &DownloadId,
     state: DownloadState,
     action: PendingAction,
 ) -> Result<(), ApplicationError> {
-    if state != expected_state(action) {
+    let allowed = match action {
+        PendingAction::Start => {
+            matches!(state, DownloadState::Queued | DownloadState::Added)
+        }
+        PendingAction::Resume => state == expected_state(action),
+    };
+    if !allowed {
         return Err(ApplicationError::Domain(DomainError::InvalidTransition {
             id: id.clone(),
             from: state,

@@ -44,7 +44,7 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn queues_a_valid_url() {
+    fn adds_a_valid_url_without_starting_it() {
         let test = fixture();
         let command = QueueDownload::new("https://example.test/a.bin", PathBuf::from("a.bin"));
 
@@ -52,7 +52,7 @@ mod tests {
 
         let downloads = test.service.list_downloads().expect("list");
         assert_eq!(downloads.len(), 1);
-        assert_eq!(downloads[0].state(), DownloadState::Queued);
+        assert_eq!(downloads[0].state(), DownloadState::Added);
         assert!(matches!(
             test.drain().as_slice(),
             [

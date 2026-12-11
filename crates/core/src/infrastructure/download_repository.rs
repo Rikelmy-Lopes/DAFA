@@ -109,6 +109,7 @@ fn recover_records(records: &[Value]) -> LoadReport<Vec<DownloadSnapshot>> {
 fn state_name(state: DownloadState) -> &'static str {
     match state {
         // Queue membership only lives in memory: never write it to disk.
+        DownloadState::Added => "added",
         DownloadState::Queued => "paused",
         DownloadState::Running => "running",
         DownloadState::Paused => "paused",
@@ -122,6 +123,7 @@ fn parse_state(value: &str) -> Option<DownloadState> {
     match value {
         // Older files may contain "queued"; restore it as paused.
         "queued" => Some(DownloadState::Paused),
+        "added" => Some(DownloadState::Added),
         "running" => Some(DownloadState::Running),
         "paused" => Some(DownloadState::Paused),
         "completed" => Some(DownloadState::Completed),
@@ -253,6 +255,20 @@ mod tests {
         let text = fs::read_to_string(repository.file_path()).expect("read");
         assert!(text.contains("\"state\": \"paused\""));
         assert!(!text.contains("queued"));
+    }
+
+    #[test]
+    fn added_download_round_trips() {
+        let (_directory, repository) = repository();
+        let mut added = snapshot();
+        added.state = DownloadState::Added;
+        added.downloaded = 0;
+        added.total = None;
+
+        repository.save(&[added.clone()]).expect("save");
+        let report = repository.load().expect("load");
+
+        assert_eq!(report.value, vec![added]);
     }
 
     #[test]

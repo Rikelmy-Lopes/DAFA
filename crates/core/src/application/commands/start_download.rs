@@ -105,7 +105,7 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(
             test.service.list_downloads().expect("list")[1].state(),
-            DownloadState::Queued
+            DownloadState::Added
         );
         gate.release();
         worker.join().expect("join");

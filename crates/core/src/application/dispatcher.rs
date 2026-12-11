@@ -47,7 +47,7 @@ mod tests {
 
         assert_eq!(
             test.service.list_downloads().expect("list")[0].state(),
-            DownloadState::Queued
+            DownloadState::Added
         );
     }
 }

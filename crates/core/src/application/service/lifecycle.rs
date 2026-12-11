@@ -43,7 +43,11 @@ impl DownloadService {
                 for record in report.value {
                     match Download::restore(record) {
                         Ok(download) => {
-                            state.queue.enqueue(download.id().clone());
+                            // An added download was never queued, so it must not
+                            // re-enter the queue on a restart.
+                            if download.state() != DownloadState::Added {
+                                state.queue.enqueue(download.id().clone());
+                            }
                             state.downloads.insert(download.id().clone(), download);
                         }
                         Err(error) => ports
@@ -82,7 +86,11 @@ impl DownloadService {
         Ok(ordered_downloads(&state).into_iter().cloned().collect())
     }
 
-    /// Adds a URL to the queue after validating the scheme.
+    /// Adds a URL to the download list after validating the scheme.
+    ///
+    /// The download is registered in the added state and is not a queue member:
+    /// the scheduler ignores it until an explicit start or resume moves it out
+    /// of the added state.
     pub fn queue_download(
         &self,
         url: &str,
@@ -113,13 +121,12 @@ impl DownloadService {
         let download = Download::new(id.clone(), parsed.to_string(), destination)?;
         let mut state = self.state()?;
         state.downloads.insert(id.clone(), download);
-        state.queue.enqueue(id.clone());
         drop(state);
         self.commit(
             &id,
             LogLevel::Info,
-            "queued",
-            "download queued",
+            "added",
+            "download added",
             DomainEvent::DownloadQueued { id: id.clone() },
         );
         self.emit(DomainEvent::QueueChanged);
@@ -359,7 +366,9 @@ impl DownloadService {
             let destination = download.destination().to_path_buf();
             state.pending.retain(|pending| &pending.id != id);
             state.downloads.remove(id);
-            state.queue.remove(id)?;
+            if state.queue.contains(id) {
+                state.queue.remove(id)?;
+            }
             destination
         };
         self.finish_removal(id, &destination)
@@ -377,18 +386,39 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn queued_download_restarts_as_paused() {
+    fn added_download_restarts_as_added_and_stays_out_of_the_queue() {
         let test = fixture();
         let id = test
             .service
             .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
-            .expect("queued");
+            .expect("added");
 
         let restarted = test.restarted_service();
         let downloads = restarted.list_downloads().expect("list");
 
         assert_eq!(downloads.len(), 1);
         assert_eq!(downloads[0].id(), &id);
+        assert_eq!(downloads[0].state(), DownloadState::Added);
+    }
+
+    #[test]
+    fn paused_download_restarts_as_paused() {
+        let test = fixture();
+        test.repository
+            .seed(vec![crate::domain::download::DownloadSnapshot {
+                id: DownloadId::new("dl-1").expect("valid id"),
+                url: "https://example.test/a.bin".to_owned(),
+                destination: PathBuf::from("a.bin"),
+                state: DownloadState::Paused,
+                downloaded: 0,
+                total: None,
+                last_error: None,
+                elapsed: Duration::ZERO,
+            }]);
+
+        let restarted = test.restarted_service();
+        let downloads = restarted.list_downloads().expect("list");
+
         assert_eq!(downloads[0].state(), DownloadState::Paused);
     }
 
@@ -591,7 +621,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_entries_keep_request_order_and_stay_queued() {
+    fn pending_entries_keep_request_order_and_stay_added() {
         let (test, gate) = single_slot_gate();
         let first = test
             .service
@@ -619,12 +649,8 @@ mod tests {
             let pending: Vec<_> = state.pending.iter().map(|entry| entry.id.clone()).collect();
             assert_eq!(pending, vec![second.clone(), third.clone()]);
             for entry in &state.pending {
-                assert!(
-                    state.queue.contains(&entry.id),
-                    "a pending entry must stay a member of the queue"
-                );
                 let download = state.downloads.get(&entry.id).expect("tracked download");
-                assert_eq!(download.state(), DownloadState::Queued);
+                assert_eq!(download.state(), DownloadState::Added);
             }
         }
 

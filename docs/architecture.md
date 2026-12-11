@@ -79,20 +79,21 @@ Reads use queries; writes use commands. The webview is a GUI adapter, not a core
 | Concept | Responsibility |
 |---------|----------------|
 | `Download` | Identity, source URL, destination, state, progress and last error |
-| `DownloadState` | `Queued`, `Running`, `Paused`, `Completed`, `Failed`, `Cancelled` |
+| `DownloadState` | `Added`, `Queued`, `Running`, `Paused`, `Completed`, `Failed`, `Cancelled` |
 | `Queue` | Ordering, concurrency limits and membership operations |
 
 The queue owns ordering and concurrency. A download owns its state and progress. A link captured from the webview becomes a download request; it is not a separate long-lived domain entity.
 
 ```text
+Added -> Running (start) or Paused
 Queued -> Running -> Completed
-Queued/Running -> Paused -> Running
+Added/Queued/Running -> Paused -> Running
 Running/Paused -> Failed
 Failed -> Queued (retry) or Cancelled
-Queued/Running/Paused/Failed -> Cancelled
+Added/Queued/Running/Paused/Failed -> Cancelled
 ```
 
-`Completed` and `Cancelled` are terminal. Remove is a queue operation, not a state. Progress is monotonic within a run and bounded by the total size. `Queued` is runtime-only: the UI shows it as `Queue`, the saved file records it as `Paused`, and a restart restores it as `Paused`.
+`Completed` and `Cancelled` are terminal. Remove is a queue operation, not a state. Progress is monotonic within a run and bounded by the total size. `Added` is the initial state of a download registered without starting: the scheduler ignores it until an explicit start or resume, the saved file records it as `added`, and a restart restores it as `added`. `Queued` is runtime-only: the saved file records it as `Paused`, and a restart restores it as `Paused`.
 
 Domain events include `DownloadQueued`, `DownloadStarted`, `DownloadProgress`, `DownloadPaused`, `DownloadResumed`, `DownloadCompleted`, `DownloadFailed`, `DownloadCancelled` and `QueueChanged`. Progress is coalesced before it reaches the UI; the UI does not need every transport chunk.
 

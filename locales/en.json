@@ -54,6 +54,7 @@
   "downloads.menu.retry": "Retry this download",
   "downloads.menu.cancel": "Cancel this download and delete partial data",
   "downloads.menu.remove": "Remove this download and its files",
+  "downloads.state.added": "Added",
   "downloads.state.queued": "Queue",
   "downloads.state.running": "Running",
   "downloads.state.paused": "Paused",
