@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reqwest::header::{
-    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
+    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
+    IF_RANGE, LAST_MODIFIED, RANGE,
 };
 use reqwest::StatusCode;
 
@@ -135,13 +136,42 @@ impl DownloadTransport for HttpTransport {
             .storage
             .existing_len(&request.destination)
             .map_err(transport_storage)?;
+        let validator = if existing > 0 {
+            self.storage
+                .resume_validator(&request.destination)
+                .map_err(transport_storage)?
+        } else {
+            None
+        };
         let mut builder = self.client.get(&request.url);
         if existing > 0 {
             builder = builder.header(RANGE, format!("bytes={existing}-"));
+            if let Some(validator) = &validator {
+                builder = builder.header(IF_RANGE, validator);
+            }
         }
         let mut response = builder.send().map_err(network_failure)?;
         let status = response.status();
         if status == StatusCode::RANGE_NOT_SATISFIABLE && existing > 0 {
+            let current_validator = validator_from_headers(response.headers());
+            if validators_conflict(validator.as_deref(), current_validator.as_deref()) {
+                self.storage
+                    .reset(&request.destination)
+                    .map_err(transport_storage)?;
+                return Err(TransportError::Network(
+                    "remote file changed since the partial download started".to_owned(),
+                ));
+            }
+            if resume_is_complete(response.headers(), existing) {
+                self.storage
+                    .finalize(&request.destination)
+                    .map_err(transport_storage)?;
+                return Ok(TransferOutcome {
+                    downloaded: existing,
+                    total: Some(existing),
+                    extension: None,
+                });
+            }
             self.storage
                 .reset(&request.destination)
                 .map_err(transport_storage)?;
@@ -153,7 +183,21 @@ impl DownloadTransport for HttpTransport {
             return Err(TransportError::HttpStatus(status.as_u16()));
         }
 
-        let mut offset = if existing > 0 && status == StatusCode::PARTIAL_CONTENT {
+        let resuming = existing > 0 && status == StatusCode::PARTIAL_CONTENT;
+        let mut offset = if resuming {
+            let start = response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_content_range_start);
+            if start != Some(existing) {
+                self.storage
+                    .reset(&request.destination)
+                    .map_err(transport_storage)?;
+                return Err(TransportError::Network(
+                    "resume response does not start at the requested offset".to_owned(),
+                ));
+            }
             existing
         } else {
             self.storage
@@ -163,6 +207,18 @@ impl DownloadTransport for HttpTransport {
         };
 
         let total = response_total(response.headers(), offset);
+        let response_validator = validator_from_headers(response.headers());
+        if resuming && validators_conflict(validator.as_deref(), response_validator.as_deref()) {
+            self.storage
+                .reset(&request.destination)
+                .map_err(transport_storage)?;
+            return Err(TransportError::Network(
+                "remote file changed since the partial download started".to_owned(),
+            ));
+        }
+        self.storage
+            .save_resume_validator(&request.destination, response_validator.as_deref())
+            .map_err(transport_storage)?;
         let header_extension = response
             .headers()
             .get(CONTENT_TYPE)
@@ -214,6 +270,13 @@ impl DownloadTransport for HttpTransport {
         }
         writer.finish().map_err(transport_storage)?;
         on_progress(offset, total);
+        if let Some(expected) = total {
+            if offset != expected {
+                return Err(TransportError::Network(format!(
+                    "incomplete response body: received {offset} of {expected} bytes"
+                )));
+            }
+        }
         if status.is_success() {
             self.storage
                 .finalize(&request.destination)
@@ -267,6 +330,43 @@ fn transport_storage(error: crate::application::ports::StorageError) -> Transpor
 /// persisted download list.
 fn network_failure(error: reqwest::Error) -> TransportError {
     TransportError::Network(error.without_url().to_string())
+}
+
+fn resume_is_complete(headers: &reqwest::header::HeaderMap, existing: u64) -> bool {
+    existing > 0
+        && headers
+            .get(CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_content_range_total)
+            == Some(existing)
+}
+
+/// Returns true when both responses carry validators and they disagree.
+fn validators_conflict(previous: Option<&str>, current: Option<&str>) -> bool {
+    matches!((previous, current), (Some(previous), Some(current)) if previous != current)
+}
+
+/// Selects a validator accepted by `If-Range`.
+///
+/// A weak ETag cannot be used for range validation, so `Last-Modified` is the
+/// fallback when the strong form is unavailable.
+fn validator_from_headers(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    if let Some(etag) = headers.get(ETAG).and_then(|value| value.to_str().ok()) {
+        if !etag.trim_start().starts_with("W/") && !etag.trim().is_empty() {
+            return Some(etag.to_owned());
+        }
+    }
+    headers
+        .get(LAST_MODIFIED)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn parse_content_range_start(value: &str) -> Option<u64> {
+    let (_, range) = value.split_once(' ')?;
+    let (start, _) = range.split_once('-')?;
+    start.parse().ok()
 }
 
 fn response_total(headers: &reqwest::header::HeaderMap, offset: u64) -> Option<u64> {
@@ -379,6 +479,70 @@ mod tests {
     #[test]
     fn malformed_content_range_is_ignored() {
         assert_eq!(parse_content_range_total("bytes 0-99/*"), None);
+    }
+
+    #[test]
+    fn resume_is_complete_when_the_partial_file_matches_the_total() {
+        let headers = headers(&[("content-range", "bytes */1000")]);
+
+        assert!(resume_is_complete(&headers, 1000));
+    }
+
+    #[test]
+    fn resume_is_not_complete_when_the_partial_file_has_a_different_size() {
+        let range = headers(&[("content-range", "bytes */1000")]);
+
+        assert!(!resume_is_complete(&range, 999));
+        assert!(!resume_is_complete(&range, 1001));
+        assert!(!resume_is_complete(&headers(&[]), 1000));
+    }
+
+    #[test]
+    fn content_range_start_is_parsed() {
+        assert_eq!(parse_content_range_start("bytes 400-999/1000"), Some(400));
+    }
+
+    #[test]
+    fn an_unsatisfied_content_range_has_no_start() {
+        assert_eq!(parse_content_range_start("bytes */1000"), None);
+    }
+
+    #[test]
+    fn validator_prefers_a_strong_etag() {
+        let headers = headers(&[
+            ("etag", "\"abc\""),
+            ("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT"),
+        ]);
+
+        assert_eq!(validator_from_headers(&headers), Some("\"abc\"".to_owned()));
+    }
+
+    #[test]
+    fn validator_uses_last_modified_for_a_weak_etag() {
+        let headers = headers(&[
+            ("etag", "W/\"abc\""),
+            ("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT"),
+        ]);
+
+        assert_eq!(
+            validator_from_headers(&headers),
+            Some("Wed, 21 Oct 2015 07:28:00 GMT".to_owned())
+        );
+    }
+
+    #[test]
+    fn validator_ignores_a_weak_etag_without_last_modified() {
+        let headers = headers(&[("etag", "W/\"abc\"")]);
+
+        assert_eq!(validator_from_headers(&headers), None);
+    }
+
+    #[test]
+    fn differing_validators_conflict() {
+        assert!(validators_conflict(Some("\"a\""), Some("\"b\"")));
+        assert!(!validators_conflict(Some("\"a\""), Some("\"a\"")));
+        assert!(!validators_conflict(None, Some("\"b\"")));
+        assert!(!validators_conflict(Some("\"a\""), None));
     }
 
     #[test]

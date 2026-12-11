@@ -1,6 +1,6 @@
 //! Test fixtures and fakes for command unit tests.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{
@@ -333,6 +333,7 @@ pub(crate) struct MemoryStorage {
     pub(crate) discarded: Mutex<Vec<PathBuf>>,
     pub(crate) renamed: Mutex<Vec<(PathBuf, PathBuf)>>,
     files: Mutex<HashSet<PathBuf>>,
+    validators: Mutex<HashMap<PathBuf, String>>,
 }
 
 impl DownloadStorage for MemoryStorage {
@@ -340,7 +341,8 @@ impl DownloadStorage for MemoryStorage {
         Ok(0)
     }
 
-    fn reset(&self, _destination: &Path) -> Result<(), StorageError> {
+    fn reset(&self, destination: &Path) -> Result<(), StorageError> {
+        self.validators.lock().expect("lock").remove(destination);
         Ok(())
     }
 
@@ -348,7 +350,36 @@ impl DownloadStorage for MemoryStorage {
         Ok(Box::new(MemoryWriter))
     }
 
+    fn resume_validator(&self, destination: &Path) -> Result<Option<String>, StorageError> {
+        Ok(self
+            .validators
+            .lock()
+            .expect("lock")
+            .get(destination)
+            .cloned())
+    }
+
+    fn save_resume_validator(
+        &self,
+        destination: &Path,
+        validator: Option<&str>,
+    ) -> Result<(), StorageError> {
+        match validator {
+            Some(value) => {
+                self.validators
+                    .lock()
+                    .expect("lock")
+                    .insert(destination.to_path_buf(), value.to_owned());
+            }
+            None => {
+                self.validators.lock().expect("lock").remove(destination);
+            }
+        }
+        Ok(())
+    }
+
     fn finalize(&self, destination: &Path) -> Result<(), StorageError> {
+        self.validators.lock().expect("lock").remove(destination);
         self.files
             .lock()
             .expect("lock")
@@ -376,6 +407,7 @@ impl DownloadStorage for MemoryStorage {
             .expect("lock")
             .push(destination.to_path_buf());
         self.files.lock().expect("lock").remove(destination);
+        self.validators.lock().expect("lock").remove(destination);
         Ok(())
     }
 

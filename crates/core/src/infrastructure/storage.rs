@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::application::ports::{DownloadStorage, PartialWriter, StorageError};
 
 const PARTIAL_SUFFIX: &str = ".part";
+const VALIDATOR_SUFFIX: &str = ".validator";
 
 /// Open append handle for one partial file.
 struct FsPartialWriter {
@@ -41,6 +42,23 @@ impl FsStorage {
         partial_name.push(PARTIAL_SUFFIX);
         Ok(destination.with_file_name(partial_name))
     }
+
+    /// Returns the sidecar path that stores the resume validator.
+    fn validator_path(destination: &Path) -> Result<PathBuf, StorageError> {
+        let partial = Self::partial_path(destination)?;
+        let file_name = partial.file_name().ok_or(StorageError::MissingFileName)?;
+        let mut validator_name = file_name.to_os_string();
+        validator_name.push(VALIDATOR_SUFFIX);
+        Ok(partial.with_file_name(validator_name))
+    }
+
+    fn remove_file(path: &Path) -> Result<(), StorageError> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(StorageError::Io(error.to_string())),
+        }
+    }
 }
 
 impl DownloadStorage for FsStorage {
@@ -54,12 +72,8 @@ impl DownloadStorage for FsStorage {
     }
 
     fn reset(&self, destination: &Path) -> Result<(), StorageError> {
-        let partial = Self::partial_path(destination)?;
-        match fs::remove_file(partial) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(StorageError::Io(error.to_string())),
-        }
+        Self::remove_file(&Self::partial_path(destination)?)?;
+        Self::remove_file(&Self::validator_path(destination)?)
     }
 
     fn open_writer(&self, destination: &Path) -> Result<Box<dyn PartialWriter>, StorageError> {
@@ -75,22 +89,53 @@ impl DownloadStorage for FsStorage {
         Ok(Box::new(FsPartialWriter { file }))
     }
 
+    fn resume_validator(&self, destination: &Path) -> Result<Option<String>, StorageError> {
+        let path = Self::validator_path(destination)?;
+        match fs::read_to_string(path) {
+            Ok(value) => {
+                let value = value.trim();
+                Ok((!value.is_empty()).then(|| value.to_owned()))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(StorageError::Io(error.to_string())),
+        }
+    }
+
+    fn save_resume_validator(
+        &self,
+        destination: &Path,
+        validator: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let path = Self::validator_path(destination)?;
+        match validator {
+            Some(value) => {
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|error| StorageError::Io(error.to_string()))?;
+                }
+                fs::write(path, value).map_err(|error| StorageError::Io(error.to_string()))
+            }
+            None => Self::remove_file(&path),
+        }
+    }
+
     fn finalize(&self, destination: &Path) -> Result<(), StorageError> {
         let partial = Self::partial_path(destination)?;
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent).map_err(|error| StorageError::Io(error.to_string()))?;
         }
+        Self::remove_file(&Self::validator_path(destination)?)?;
         fs::rename(partial, destination).map_err(|error| StorageError::Io(error.to_string()))?;
         Ok(())
     }
 
     fn discard(&self, destination: &Path) -> Result<(), StorageError> {
-        for path in [Self::partial_path(destination)?, destination.to_path_buf()] {
-            match fs::remove_file(path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(StorageError::Io(error.to_string())),
-            }
+        for path in [
+            Self::partial_path(destination)?,
+            Self::validator_path(destination)?,
+            destination.to_path_buf(),
+        ] {
+            Self::remove_file(&path)?;
         }
         Ok(())
     }
@@ -157,6 +202,70 @@ mod tests {
 
         let partial = FsStorage::partial_path(&destination).expect("partial");
         assert_eq!(fs::read(partial).expect("read"), b"hello world");
+    }
+
+    #[test]
+    fn resume_validator_round_trips() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("file.bin");
+        let storage = FsStorage;
+
+        storage
+            .save_resume_validator(&destination, Some("\"abc\""))
+            .expect("save");
+        assert_eq!(
+            storage.resume_validator(&destination).expect("read"),
+            Some("\"abc\"".to_owned())
+        );
+
+        storage
+            .save_resume_validator(&destination, None)
+            .expect("clear");
+        assert_eq!(storage.resume_validator(&destination).expect("read"), None);
+    }
+
+    #[test]
+    fn reset_removes_the_resume_validator() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("file.bin");
+        let storage = FsStorage;
+        storage
+            .save_resume_validator(&destination, Some("\"abc\""))
+            .expect("save");
+
+        storage.reset(&destination).expect("reset");
+
+        assert_eq!(storage.resume_validator(&destination).expect("read"), None);
+    }
+
+    #[test]
+    fn finalize_removes_the_resume_validator() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("file.bin");
+        let storage = FsStorage;
+        append(&storage, &destination, b"data");
+        storage
+            .save_resume_validator(&destination, Some("\"abc\""))
+            .expect("save");
+
+        storage.finalize(&destination).expect("finalize");
+
+        assert_eq!(storage.resume_validator(&destination).expect("read"), None);
+    }
+
+    #[test]
+    fn discard_removes_the_resume_validator() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("file.bin");
+        let storage = FsStorage;
+        append(&storage, &destination, b"data");
+        storage
+            .save_resume_validator(&destination, Some("\"abc\""))
+            .expect("save");
+
+        storage.discard(&destination).expect("discard");
+
+        assert_eq!(storage.resume_validator(&destination).expect("read"), None);
     }
 
     #[test]

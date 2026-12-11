@@ -157,6 +157,14 @@ pub trait DownloadStorage: Send + Sync {
     fn reset(&self, destination: &Path) -> Result<(), StorageError>;
     /// Opens the partial file for appending, creating it when missing.
     fn open_writer(&self, destination: &Path) -> Result<Box<dyn PartialWriter>, StorageError>;
+    /// Returns the validator saved for the partial file, when one exists.
+    fn resume_validator(&self, destination: &Path) -> Result<Option<String>, StorageError>;
+    /// Saves the validator used by the next `If-Range` resume, or clears it for `None`.
+    fn save_resume_validator(
+        &self,
+        destination: &Path,
+        validator: Option<&str>,
+    ) -> Result<(), StorageError>;
     /// Publishes the partial file at the destination path.
     fn finalize(&self, destination: &Path) -> Result<(), StorageError>;
     /// Deletes the partial file and any published destination.
