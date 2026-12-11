@@ -46,7 +46,8 @@ pub fn sync_webview(
         };
         match BrowserWebView::create(frame, rect, scale, initial, view_model.browser_sender()) {
             Ok(created) => *webview = Some(created),
-            Err(_) => {
+            Err(e) => {
+                tracing::error!(error = %e, "Failed to create webview");
                 view_model.report_webview_failure();
                 return;
             }
@@ -56,8 +57,15 @@ pub fn sync_webview(
     let commands = view_model.take_browser_commands();
     apply_browser_commands(webview, commands, view_model);
     if let Some(webview) = webview {
-        if webview.show(rect, scale).unwrap_or(false) {
-            context.request_repaint();
+        match webview.show(rect, scale) {
+            Ok(repaint) => {
+                if repaint {
+                    context.request_repaint();
+                }
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "Failed to show webview");
+            }
         }
     }
 }
