@@ -95,12 +95,14 @@ impl DownloadService {
                 parsed.scheme().to_owned(),
             ));
         }
-        let mut state = self.state()?;
-        let reserved: Vec<PathBuf> = state
-            .downloads
-            .values()
-            .map(|download| download.destination().to_path_buf())
-            .collect();
+        let reserved: Vec<PathBuf> = {
+            let state = self.state()?;
+            state
+                .downloads
+                .values()
+                .map(|download| download.destination().to_path_buf())
+                .collect()
+        };
         let destination = self
             .inner
             .ports
@@ -109,6 +111,7 @@ impl DownloadService {
             .map_err(ApplicationError::Storage)?;
         let id = self.inner.ports.ids.next_download_id();
         let download = Download::new(id.clone(), parsed.to_string(), destination)?;
+        let mut state = self.state()?;
         state.downloads.insert(id.clone(), download);
         state.queue.enqueue(id.clone());
         drop(state);
