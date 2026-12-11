@@ -250,9 +250,7 @@ impl ViewModel {
                     self.download_url(url);
                 }
                 BrowserMessage::SourceProbed { url, metadata } => {
-                    if let Some(prompt) = self.downloads_tab.pending_download.as_mut() {
-                        prompt.apply_probed_metadata(&url, &metadata);
-                    }
+                    self.apply_probed_metadata(&url, &metadata);
                 }
                 BrowserMessage::ManualProbed {
                     request,

@@ -1,9 +1,11 @@
 //! Downloads tab state and commands.
 
+use std::sync::Arc;
+
 use dafa_core::{
     suggest_file_name, CancelDownload, Command, DomainEvent, Download, DownloadId, FileLink,
     OpenDownload, PauseDownload, QueueAndStartDownload, QueueDownload, RemoveDownload,
-    ResumeDownload, RetryAndStartDownload, StartDownload,
+    ResumeDownload, RetryAndStartDownload, SourceMetadata, StartDownload,
 };
 
 use crate::download_prompt::DownloadPrompt;
@@ -190,6 +192,21 @@ impl ViewModel {
         self.resolve_destination(&mut prompt);
         self.downloads_tab.pending_download = Some(prompt);
         self.downloads_tab.dialog_focus = true;
+    }
+
+    /// Applies probed source metadata to the pending download.
+    ///
+    /// A probed name changes the destination, so the same resolution used when
+    /// the dialog opened runs again and the dialog keeps showing the final name.
+    pub(super) fn apply_probed_metadata(&mut self, url: &str, metadata: &SourceMetadata) {
+        let Some(mut prompt) = self.downloads_tab.pending_download.take() else {
+            return;
+        };
+        let service = Arc::clone(&self.service);
+        prompt.apply_probed_metadata(url, metadata, move |destination| {
+            service.available_destination(destination).ok()
+        });
+        self.downloads_tab.pending_download = Some(prompt);
     }
 
     /// Replaces the prompt destination with a free one when the disk is reachable.

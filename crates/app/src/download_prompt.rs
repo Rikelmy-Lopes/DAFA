@@ -100,8 +100,16 @@ impl DownloadPrompt {
     /// Records metadata probed from this prompt's source, ignoring another URL.
     ///
     /// A probed name replaces the derived stem only while the user has not
-    /// edited it, so a late response never clobbers typed input.
-    pub fn apply_probed_metadata(&mut self, url: &str, metadata: &SourceMetadata) {
+    /// edited it, so a late response never clobbers typed input. When the
+    /// derived name changes, `resolve` picks a free destination so the dialog
+    /// keeps showing the final numbered file name.
+    pub fn apply_probed_metadata(
+        &mut self,
+        url: &str,
+        metadata: &SourceMetadata,
+        resolve: impl Fn(&Path) -> Option<PathBuf>,
+    ) {
+        let derived = (self.file_name.clone(), self.extension.clone());
         if self.url != url {
             return;
         }
@@ -119,6 +127,11 @@ impl DownloadPrompt {
         }
         if let Some(size) = metadata.size_bytes {
             self.size_bytes = Some(size);
+        }
+        if (self.file_name.clone(), self.extension.clone()) != derived {
+            if let Some(available) = resolve(&self.destination()) {
+                self.set_destination_path(available);
+            }
         }
     }
 
@@ -225,6 +238,7 @@ mod tests {
         prompt.apply_probed_metadata(
             "https://example.test/download",
             &metadata(Some("QUANTV - JUNHO 2026.rar"), None, Some(45897258)),
+            |_| None,
         );
 
         assert_eq!(prompt.file_name, "QUANTV - JUNHO 2026");
@@ -245,6 +259,7 @@ mod tests {
         prompt.apply_probed_metadata(
             "https://example.test/download",
             &metadata(Some("real.rar"), None, None),
+            |_| None,
         );
 
         assert_eq!(prompt.file_name, "my report");
@@ -263,6 +278,7 @@ mod tests {
         prompt.apply_probed_metadata(
             "https://example.test/other",
             &metadata(Some("other.rar"), None, Some(2048)),
+            |_| None,
         );
 
         assert_eq!(prompt.file_name, "download");
@@ -282,10 +298,106 @@ mod tests {
         prompt.apply_probed_metadata(
             "https://example.test/download",
             &metadata(None, Some("pdf"), None),
+            |_| None,
         );
 
         assert_eq!(prompt.file_name, "download");
         assert_eq!(prompt.extension, "pdf");
+    }
+
+    #[test]
+    fn probed_name_collision_replaces_the_destination_with_a_free_name() {
+        let mut prompt = DownloadPrompt::new(
+            "https://example.test/download",
+            "download",
+            None,
+            Path::new("C:/Downloads"),
+        );
+        // The resolver reports "setup.exe" as taken and offers the numbered variant.
+        let resolve = |destination: &Path| {
+            if destination == Path::new("C:/Downloads").join("setup.exe") {
+                Some(Path::new("C:/Downloads").join("setup-1.exe"))
+            } else {
+                Some(destination.to_path_buf())
+            }
+        };
+
+        prompt.apply_probed_metadata(
+            "https://example.test/download",
+            &metadata(Some("setup.exe"), None, None),
+            resolve,
+        );
+
+        assert_eq!(
+            prompt.destination(),
+            Path::new("C:/Downloads").join("setup-1.exe")
+        );
+    }
+
+    #[test]
+    fn probed_name_without_a_collision_keeps_its_destination() {
+        let mut prompt = DownloadPrompt::new(
+            "https://example.test/download",
+            "download",
+            None,
+            Path::new("C:/Downloads"),
+        );
+
+        prompt.apply_probed_metadata(
+            "https://example.test/download",
+            &metadata(Some("setup.exe"), None, None),
+            |destination: &Path| Some(destination.to_path_buf()),
+        );
+
+        assert_eq!(
+            prompt.destination(),
+            Path::new("C:/Downloads").join("setup.exe")
+        );
+    }
+
+    #[test]
+    fn probed_metadata_keeps_a_user_typed_destination() {
+        let mut prompt = DownloadPrompt::new(
+            "https://example.test/download",
+            "download",
+            None,
+            Path::new("C:/Downloads"),
+        );
+        prompt.set_file_name("my report");
+        let resolve = |destination: &Path| Some(destination.to_path_buf());
+
+        prompt.apply_probed_metadata(
+            "https://example.test/download",
+            &metadata(Some("real.rar"), None, None),
+            resolve,
+        );
+
+        assert_eq!(prompt.file_name, "my report");
+        assert_eq!(
+            prompt.destination(),
+            Path::new("C:/Downloads").join("my report")
+        );
+    }
+
+    #[test]
+    fn probed_metadata_for_another_source_never_touches_the_destination() {
+        let mut prompt = DownloadPrompt::new(
+            "https://example.test/download",
+            "download",
+            None,
+            Path::new("C:/Downloads"),
+        );
+
+        prompt.apply_probed_metadata(
+            "https://example.test/other",
+            &metadata(Some("other.rar"), None, None),
+            |_| Some(Path::new("C:/Downloads").join("hijacked.rar")),
+        );
+
+        assert_eq!(
+            prompt.destination(),
+            Path::new("C:/Downloads").join("download")
+        );
     }
 
     #[test]
