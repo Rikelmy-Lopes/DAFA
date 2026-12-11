@@ -168,7 +168,7 @@ The egui thread owns UI state. The webview owns its platform UI-thread lifecycle
 
 Segment transfers are bounded by both `segment_count` and the global download limit. The storage adapter coordinates byte writes so segments do not corrupt the destination. Cancellation is cooperative: workers stop at checkpoints, and the use case decides whether partial data is kept for resume or removed. Shutdown stops new work, waits for or cancels active work, flushes logs and saves configuration atomically.
 
-When the download limit is reached, a start or resume request does not fail. The download joins a first-in, first-out waiting list in request order, and the service starts the next waiting download as soon as an active transfer ends. Only an explicit start or resume joins this list, so a download added without starting stays queued until the user starts it.
+When the download limit is reached, a start or resume request does not fail. The download joins a first-in, first-out waiting list in request order, and the service starts the next waiting download as soon as an active transfer ends. A raised limit also pumps the waiting list immediately, and the released downloads run on their own workers instead of blocking the settings call. Only an explicit start or resume joins this list, so a download added without starting stays queued until the user starts it.
 
 There is no global mutable state. The composition root owns the object graph and injects it.
 

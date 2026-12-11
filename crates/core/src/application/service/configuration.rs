@@ -29,10 +29,15 @@ impl DownloadService {
         // Release the configuration lock before taking state. A transfer reads
         // the configuration before locking state, so the two locks never nest.
         self.inner.bandwidth.set_limit(config.download_speed_limit);
-        let mut state = self.state()?;
-        state
-            .queue
-            .set_max_concurrent(config.max_concurrent_downloads)?;
+        {
+            let mut state = self.state()?;
+            state
+                .queue
+                .set_max_concurrent(config.max_concurrent_downloads)?;
+        }
+        // A higher limit can release downloads that were waiting for capacity.
+        // Pump without blocking the settings call on the released transfers.
+        self.pump();
         Ok(())
     }
 
@@ -50,9 +55,14 @@ impl DownloadService {
 mod tests {
     use super::*;
 
-    use crate::application::commands::test_support::fixture;
+    use crate::application::commands::test_support::{
+        fixture, fixture_with, Fixture, Gate, GateTransport,
+    };
+    use crate::domain::download::DownloadState;
+    use std::path::PathBuf;
+    use std::sync::Arc;
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn apply_config_releases_the_config_lock_before_locking_state() {
@@ -80,5 +90,65 @@ mod tests {
             observed.expect("configuration must stay readable while state is locked"),
             "configuration read must not wait for the state lock"
         );
+    }
+
+    /// Waits until every download reaches the completed state.
+    fn wait_for_completion(test: &Fixture) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let completed = test
+                .service
+                .list_downloads()
+                .expect("list")
+                .iter()
+                .filter(|download| download.state() == DownloadState::Completed)
+                .count();
+            if completed == 3 {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "released downloads did not complete"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn raising_the_limit_starts_waiting_downloads() {
+        let gate = Arc::new(Gate::default());
+        let config = Config {
+            max_concurrent_downloads: 1,
+            ..Config::default()
+        };
+        let test = fixture_with(Arc::new(GateTransport(gate.clone())), config);
+        let ids: Vec<_> = ["a.bin", "b.bin", "c.bin"]
+            .iter()
+            .map(|name| {
+                test.service
+                    .queue_download(&format!("https://example.test/{name}"), PathBuf::from(name))
+                    .expect("queued")
+            })
+            .collect();
+
+        let service = test.service.clone();
+        let first = ids[0].clone();
+        let worker = thread::spawn(move || service.start(&first));
+        gate.wait_entered(1);
+        test.service.start(&ids[1]).expect("start second");
+        test.service.start(&ids[2]).expect("start third");
+
+        let raised = Config {
+            max_concurrent_downloads: 3,
+            ..Config::default()
+        };
+        test.service.apply_config(&raised).expect("apply config");
+
+        // The two waiting downloads must now run beside the first one.
+        gate.wait_entered(3);
+
+        gate.release();
+        worker.join().expect("join").expect("start first");
+        wait_for_completion(&test);
     }
 }

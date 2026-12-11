@@ -145,13 +145,13 @@ impl DownloadService {
         };
         if has_pending {
             self.enqueue_pending(id, action)?;
-            self.pump();
+            self.pump_and_wait();
             return Ok(());
         }
         match self.begin(id, action)? {
             Some((control, slot)) => {
                 let result = self.run_started(id, action, control, slot);
-                self.pump();
+                self.pump_and_wait();
                 result
             }
             None => {

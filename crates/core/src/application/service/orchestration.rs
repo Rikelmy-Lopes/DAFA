@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 
 use crate::application::config::LogLevel;
 use crate::application::errors::ApplicationError;
@@ -15,6 +16,7 @@ use super::model::{DownloadService, PendingAction};
 use super::transfer::{ActiveTransfer, StartedTransfer, StopIntent, TransferControl, TransferSlot};
 
 /// One pending download that has been taken and reserved for a transfer.
+#[derive(Clone)]
 struct ClaimedTransfer {
     id: DownloadId,
     action: PendingAction,
@@ -143,18 +145,65 @@ impl DownloadService {
         }
     }
 
-    /// Runs pending downloads until the limit is reached or the queue is empty.
+    /// Starts every pending download that fits the limit, on its own worker thread.
+    ///
+    /// The caller keeps control, so a capacity change (for example raising the
+    /// concurrency limit) does not block on the transfers it releases.
     pub(super) fn pump(&self) {
-        while let Ok(Some(claimed)) = self.claim_next() {
-            if let Err(error) =
-                self.run_started(&claimed.id, claimed.action, claimed.control, claimed.slot)
-            {
-                self.inner
-                    .ports
-                    .logger
-                    .error(&format!("could not run a queued download: {error}"));
+        let handles = self.schedule_pending();
+        // Dropping the handles detaches the workers. Each one pumps again when its
+        // transfer ends, so the remaining waiting downloads are never stranded.
+        drop(handles);
+    }
+
+    /// Starts pending downloads and waits until the ones it released have finished.
+    ///
+    /// A start requested by the user keeps its blocking contract: when it returns,
+    /// every download it released has reached a final state.
+    pub(super) fn pump_and_wait(&self) {
+        for handle in self.schedule_pending() {
+            if handle.join().is_err() {
+                self.inner.ports.logger.error("a download worker panicked");
             }
         }
+    }
+
+    /// Claims and starts every pending download that fits the limit.
+    fn schedule_pending(&self) -> Vec<JoinHandle<()>> {
+        let mut handles = Vec::new();
+        while let Ok(Some(claimed)) = self.claim_next() {
+            let worker = self.clone();
+            let fallback = claimed.clone();
+            let spawned = thread::Builder::new()
+                .name(format!("download-{}", claimed.id.as_str()))
+                .spawn(move || worker.run_claimed(claimed));
+            match spawned {
+                Ok(handle) => handles.push(handle),
+                Err(error) => {
+                    self.inner
+                        .ports
+                        .logger
+                        .error(&format!("could not spawn a download worker: {error}"));
+                    // The download is already reserved as running, so run it here
+                    // instead of leaving a slot that never ends.
+                    self.run_claimed(fallback);
+                }
+            }
+        }
+        handles
+    }
+
+    /// Runs one claimed transfer, then releases the next waiting downloads.
+    fn run_claimed(&self, claimed: ClaimedTransfer) {
+        if let Err(error) =
+            self.run_started(&claimed.id, claimed.action, claimed.control, claimed.slot)
+        {
+            self.inner
+                .ports
+                .logger
+                .error(&format!("could not run a queued download: {error}"));
+        }
+        self.pump_and_wait();
     }
 
     fn run_transfer(
