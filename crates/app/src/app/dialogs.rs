@@ -104,7 +104,9 @@ fn show_download_dialog(
     theme: &Theme,
     labels: &DialogLabels,
 ) {
-    let focus = view_model.take_dialog_focus();
+    // Keyboard focus is requested again every frame while resolving, so the
+    // name field receives it once the final (numbered) name appears.
+    let focus = view_model.take_dialog_focus() || view_model.download_dialog_resolving();
     let Some(prompt) = view_model.pending_download_mut() else {
         return;
     };

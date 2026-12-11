@@ -152,6 +152,7 @@ mod tests {
             "settings.log_level",
             "download.dialog.change_folder",
             "download.dialog.copy",
+            "download.dialog.loading",
             "download.dialog.extension",
             "download.dialog.start",
             "download.dialog.add",

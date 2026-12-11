@@ -22,6 +22,8 @@ pub struct DownloadPrompt {
     pub directory: PathBuf,
     /// True while the stem is the one this prompt derived, so a later probe may replace it.
     auto_file_name: bool,
+    /// True while the source metadata probe is still in flight.
+    resolving: bool,
 }
 
 impl DownloadPrompt {
@@ -40,6 +42,7 @@ impl DownloadPrompt {
             size_bytes,
             directory: downloads_dir.to_path_buf(),
             auto_file_name: true,
+            resolving: false,
         }
     }
 
@@ -97,6 +100,16 @@ impl DownloadPrompt {
         self.extension = sanitize_extension(value);
     }
 
+    /// Marks the metadata probe as in flight, so the dialog can show a loading state.
+    pub fn set_resolving(&mut self, resolving: bool) {
+        self.resolving = resolving;
+    }
+
+    /// Returns true while the source metadata probe is still in flight.
+    pub fn is_resolving(&self) -> bool {
+        self.resolving
+    }
+
     /// Records metadata probed from this prompt's source, ignoring another URL.
     ///
     /// A probed name replaces the derived stem only while the user has not
@@ -113,6 +126,7 @@ impl DownloadPrompt {
         if self.url != url {
             return;
         }
+        self.resolving = false;
         if self.auto_file_name {
             if let Some(name) = &metadata.file_name {
                 let (file_name, extension) = split_file_name(&sanitize_file_name(name));
@@ -224,6 +238,43 @@ mod tests {
         prompt.set_file_name("a/b:c?d");
 
         assert_eq!(prompt.file_name, "a/b:c?d");
+    }
+
+    #[test]
+    fn a_new_prompt_is_not_resolving() {
+        let prompt = DownloadPrompt::new(
+            "https://example.test/download",
+            "download",
+            None,
+            Path::new("C:/Downloads"),
+        );
+
+        assert!(!prompt.is_resolving());
+    }
+
+    #[test]
+    fn resolving_stays_on_until_the_matching_probe_arrives() {
+        let mut prompt = DownloadPrompt::new(
+            "https://example.test/download",
+            "download",
+            None,
+            Path::new("C:/Downloads"),
+        );
+        prompt.set_resolving(true);
+
+        prompt.apply_probed_metadata(
+            "https://example.test/other",
+            &metadata(Some("other.rar"), None, Some(2048)),
+            |_| None,
+        );
+        assert!(prompt.is_resolving());
+
+        prompt.apply_probed_metadata(
+            "https://example.test/download",
+            &metadata(Some("download"), None, Some(2048)),
+            |_| None,
+        );
+        assert!(!prompt.is_resolving());
     }
 
     #[test]

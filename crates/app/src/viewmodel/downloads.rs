@@ -94,6 +94,14 @@ impl ViewModel {
         self.downloads_tab.open_menu = None;
     }
 
+    /// Returns true while the pending download is still resolving its metadata.
+    pub fn download_dialog_resolving(&self) -> bool {
+        self.downloads_tab
+            .pending_download
+            .as_ref()
+            .is_some_and(|prompt| prompt.is_resolving())
+    }
+
     /// Returns true once after the dialog opens, to request keyboard focus.
     pub fn take_dialog_focus(&mut self) -> bool {
         std::mem::take(&mut self.downloads_tab.dialog_focus)
@@ -111,6 +119,10 @@ impl ViewModel {
         let Some(prompt) = self.downloads_tab.pending_download.take() else {
             return;
         };
+        if prompt.is_resolving() {
+            self.downloads_tab.pending_download = Some(prompt);
+            return;
+        }
         self.set_scan_modal_open(false);
         let destination = prompt.destination();
         self.dispatch(
@@ -127,6 +139,10 @@ impl ViewModel {
         let Some(prompt) = self.downloads_tab.pending_download.take() else {
             return;
         };
+        if prompt.is_resolving() {
+            self.downloads_tab.pending_download = Some(prompt);
+            return;
+        }
         self.set_scan_modal_open(false);
         let destination = prompt.destination();
         self.dispatch(
@@ -181,6 +197,7 @@ impl ViewModel {
     /// Opens the dialog, resolves a free destination and starts the size probe.
     fn open_download_prompt(&mut self, mut prompt: DownloadPrompt) {
         self.resolve_destination(&mut prompt);
+        prompt.set_resolving(true);
         let url = prompt.url.clone();
         self.downloads_tab.pending_download = Some(prompt);
         self.downloads_tab.dialog_focus = true;
@@ -222,9 +239,10 @@ impl ViewModel {
         let service = std::sync::Arc::clone(&self.service);
         let sender = self.scan_sender.clone();
         std::thread::spawn(move || {
-            if let Ok(metadata) = service.probe_metadata(&url) {
-                let _ = sender.send(BrowserMessage::SourceProbed { url, metadata });
-            }
+            // A failed probe still reports back so the dialog never stays in
+            // the loading state; the shown values simply stay as they were.
+            let metadata = service.probe_metadata(&url).unwrap_or_default();
+            let _ = sender.send(BrowserMessage::SourceProbed { url, metadata });
         });
     }
 

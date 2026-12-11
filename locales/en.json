@@ -141,6 +141,7 @@
   "download.dialog.extension": "Extension",
   "download.dialog.size": "Size",
   "download.dialog.size_unknown": "Unknown",
+  "download.dialog.loading": "Resolving…",
   "download.dialog.location": "Save to",
   "download.dialog.change_folder": "Change folder",
   "download.dialog.start": "Start",

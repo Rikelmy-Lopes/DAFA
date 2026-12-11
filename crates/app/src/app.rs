@@ -151,6 +151,7 @@ impl eframe::App for DafaApp {
             extension: self.view_model.t("download.dialog.extension"),
             size: self.view_model.t("download.dialog.size"),
             size_unknown: self.view_model.t("download.dialog.size_unknown"),
+            loading: self.view_model.t("download.dialog.loading"),
             location: self.view_model.t("download.dialog.location"),
             change_folder: self.view_model.t("download.dialog.change_folder"),
             start: self.view_model.t("download.dialog.start"),
