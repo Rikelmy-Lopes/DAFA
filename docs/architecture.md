@@ -79,20 +79,21 @@ Reads use queries; writes use commands. The webview is a GUI adapter, not a core
 | Concept | Responsibility |
 |---------|----------------|
 | `Download` | Identity, source URL, destination, state, progress and last error |
-| `DownloadState` | `Queued`, `Running`, `Paused`, `Completed`, `Failed`, `Cancelled` |
+| `DownloadState` | `Added`, `Queued`, `Running`, `Paused`, `Completed`, `Failed`, `Cancelled` |
 | `Queue` | Ordering, concurrency limits and membership operations |
 
 The queue owns ordering and concurrency. A download owns its state and progress. A link captured from the webview becomes a download request; it is not a separate long-lived domain entity.
 
 ```text
+Added -> Running (start) or Paused, or Queued when the start waits
 Queued -> Running -> Completed
-Queued/Running -> Paused -> Running
+Added/Queued/Running -> Paused -> Running
 Running/Paused -> Failed
 Failed -> Queued (retry) or Cancelled
-Queued/Running/Paused/Failed -> Cancelled
+Added/Queued/Running/Paused/Failed -> Cancelled
 ```
 
-`Completed` and `Cancelled` are terminal. Remove is a queue operation, not a state. Progress is monotonic within a run and bounded by the total size. `Queued` is runtime-only: the UI shows it as `Queue`, the saved file records it as `Paused`, and a restart restores it as `Paused`.
+`Completed` and `Cancelled` are terminal. Remove is a queue operation, not a state. Progress is monotonic within a run and bounded by the total size. `Added` is the initial state of a download registered without starting: the scheduler ignores it until an explicit start or resume, the saved file records it as `added`, and a restart restores it as `added`. `Queued` is runtime-only: the saved file records it as `Paused`, and a restart restores it as `Paused`.
 
 Domain events include `DownloadQueued`, `DownloadStarted`, `DownloadProgress`, `DownloadPaused`, `DownloadResumed`, `DownloadCompleted`, `DownloadFailed`, `DownloadCancelled` and `QueueChanged`. Progress is coalesced before it reaches the UI; the UI does not need every transport chunk.
 
@@ -101,7 +102,7 @@ Domain events include `DownloadQueued`, `DownloadStarted`, `DownloadProgress`, `
 | Port | Adapter | Responsibility |
 |------|---------|----------------|
 | `DownloadTransport` | HTTP transport adapter | Range requests, segment transfers, resume, cancellation and progress |
-| `DownloadStorage` | Filesystem adapter | Temporary files, byte writes, resume offsets, atomic publication and deletion |
+| `DownloadStorage` | Filesystem adapter | Temporary files, byte writes, resume offsets, resume validators, atomic publication and deletion |
 | `ConfigRepository` | JSON config adapter | Load, validate, migrate and atomically save configuration |
 | `DownloadRepository` | JSON download adapter | Load and atomically save the download list, kept apart from the configuration |
 | `Logger` | Logging adapter | Structured logs, rotation and redaction |
@@ -134,17 +135,22 @@ Initial config schema:
 | `max_concurrent_downloads` | positive integer | `2` | Global download limit |
 | `segment_count` | positive integer | `4` | Segments per download |
 | `webview_enabled` | boolean | `true` | Embedded browser visibility |
+| `download_speed_limit` | non-negative integer (0 = `MAX`/unlimited) | `0` | Global shared bandwidth cap; one of the fixed preset steps |
 | `log_level` | `error` \| `warn` \| `info` \| `debug` \| `trace` | `info` | Minimum log level |
 
-The config adapter owns defaults, validation and migration. A missing file is created with defaults. A malformed file falls back to defaults, logs a warning and informs the user. An invalid known field falls back to that field's default; unknown fields are ignored. Unsupported versions are logged and fall back to defaults. Saves are atomic: write a temporary file in the same directory, flush it, then rename it into place. The initial log level is read from configuration before the logger starts; later changes update the running logger.
+The config adapter owns defaults, validation and migration. A missing file is created with defaults. A malformed file is renamed to `config.json.bak`, falls back to defaults, logs a warning and informs the user. An invalid known field falls back to that field's default; unknown fields are ignored. Unsupported versions are treated as malformed. Saves are atomic: write a temporary file in the same directory, flush it, then rename it into place. The initial log level is read from configuration before the logger starts; later changes update the running logger.
 
 The transport may reduce `segment_count` when the server does not support ranges. Effective concurrency is the smaller of the configured download limit and available segment workers.
+
+A resume stores the server's strong `ETag`, or `Last-Modified` when no strong ETag exists, in a sidecar beside the `.part` file. The next request sends it as `If-Range`, verifies that a partial response starts at the saved offset and rejects a changed validator. A `416` response whose `Content-Range` total equals the partial length means the file is already complete, so the transport publishes it instead of deleting it.
+
+The global speed cap is a shared token bucket, not a per-transfer throttle. Every active transfer registers with the bandwidth coordinator and receives an equal share of the configured cap; the share is recomputed whenever a transfer starts, pauses, finishes or is cancelled, so a freed slot immediately raises the remaining downloads' shares. Queued and paused transfers hold no share. The settings slider previews the new cap on running transfers and persists it only when the user saves.
 
 ## Download list persistence
 
 The download list lives in its own `downloads.json`, never in the configuration file. The service saves the list after every lifecycle change: queue, start, pause, resume, failure, completion, cancellation and removal. Saves are atomic, following the same temporary-file-and-rename rule as configuration.
 
-On startup the list is restored in queue order. A download saved while running or queued is restored as paused, because no transfer or queue membership survives the process; the user resumes it explicitly. Stored progress is refreshed from the `.part` file left on disk, so a resume continues from the real byte offset. The waiting list is not persisted, so after a restart a queued or paused download waits for a new start or resume request. A malformed or unsupported file is logged as a warning and the application starts with an empty list.
+On startup the list is restored in queue order. A download saved while running or queued is restored as paused, because no transfer or queue membership survives the process; the user resumes it explicitly. Startup restores the saved progress without touching disk. When a transfer begins from a start or resume request, the service reads the `.part` file and replaces the saved progress with its real length, so a deleted partial file resets the progress and the transfer starts from zero. The waiting list is not persisted, so after a restart a queued or paused download waits for a new start or resume request. A malformed or unsupported file is renamed to `downloads.json.bak`, logged as a warning and the application starts with an empty list. A file that parses keeps every valid record; an unreadable record is skipped with a warning.
 
 ## Logging
 
@@ -163,9 +169,13 @@ Never log secrets, credentials or a full URL with a query string. Log a redacted
 
 The egui thread owns UI state. The webview owns its platform UI-thread lifecycle and communicates only by messages. Download and filesystem work runs on background workers; results cross back through channels or messages. Only the UI thread touches egui state.
 
+The view model sends every command to one ordered worker, so feedback arrives in intent order. Consecutive speed-limit previews collapse to the newest value before they run. Start, resume, retry and queue-and-start commands enqueue their transfer and return immediately; the transfer itself runs on its own worker, so a long download never delays a toast or another command.
+
+Speed-limit previews are applied in request order: each preview takes a sequence number when it starts and only a newer request may replace it. A preview updates only the speed field, so it cannot overwrite a concurrent configuration save.
+
 Segment transfers are bounded by both `segment_count` and the global download limit. The storage adapter coordinates byte writes so segments do not corrupt the destination. Cancellation is cooperative: workers stop at checkpoints, and the use case decides whether partial data is kept for resume or removed. Shutdown stops new work, waits for or cancels active work, flushes logs and saves configuration atomically.
 
-When the download limit is reached, a start or resume request does not fail. The download joins a first-in, first-out waiting list in request order, and the service starts the next waiting download as soon as an active transfer ends. Only an explicit start or resume joins this list, so a download added without starting stays queued until the user starts it.
+When the download limit is reached, a start or resume request does not fail. The download joins a first-in, first-out waiting list in request order, and the service starts the next waiting download as soon as an active transfer ends. A raised limit also pumps the waiting list immediately, and the released downloads run on their own workers instead of blocking the settings call. Only an explicit start or resume joins this list, so a download added without starting stays queued until the user starts it.
 
 There is no global mutable state. The composition root owns the object graph and injects it.
 

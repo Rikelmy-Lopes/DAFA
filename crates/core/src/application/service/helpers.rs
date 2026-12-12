@@ -1,31 +1,10 @@
 //! Queue ordering, capacity and state guards shared by the service use cases.
 
 use crate::application::errors::ApplicationError;
-use crate::application::ports::DownloadStorage;
-use crate::domain::download::{Download, DownloadId, DownloadSnapshot, DownloadState};
+use crate::domain::download::{Download, DownloadId, DownloadState};
 use crate::domain::errors::DomainError;
 
 use super::model::{PendingAction, ServiceState};
-
-/// Refreshes the saved progress from the partial file left by a previous run.
-pub(super) fn recover_progress(
-    storage: &dyn DownloadStorage,
-    mut snapshot: DownloadSnapshot,
-) -> DownloadSnapshot {
-    if !matches!(
-        snapshot.state,
-        DownloadState::Running | DownloadState::Paused
-    ) {
-        return snapshot;
-    }
-    if let Ok(present) = storage.existing_len(&snapshot.destination) {
-        snapshot.downloaded = snapshot.downloaded.max(present);
-        if let Some(total) = snapshot.total {
-            snapshot.downloaded = snapshot.downloaded.min(total);
-        }
-    }
-    snapshot
-}
 
 /// Returns downloads in queue order, followed by any that left the queue.
 pub(super) fn ordered_downloads(state: &ServiceState) -> Vec<&Download> {
@@ -62,12 +41,21 @@ pub(super) fn expected_state(action: PendingAction) -> DownloadState {
 }
 
 /// Rejects a pending action whose download is no longer in the expected state.
+///
+/// A start may run on a queued download or on an added one that has never been
+/// queued, so both states are accepted for the start action.
 pub(super) fn ensure_expected_state(
     id: &DownloadId,
     state: DownloadState,
     action: PendingAction,
 ) -> Result<(), ApplicationError> {
-    if state != expected_state(action) {
+    let allowed = match action {
+        PendingAction::Start => {
+            matches!(state, DownloadState::Queued | DownloadState::Added)
+        }
+        PendingAction::Resume => state == expected_state(action),
+    };
+    if !allowed {
         return Err(ApplicationError::Domain(DomainError::InvalidTransition {
             id: id.clone(),
             from: state,

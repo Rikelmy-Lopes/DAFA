@@ -25,6 +25,8 @@ pub struct DialogLabels {
     pub size: String,
     /// Fallback when the size is unknown.
     pub size_unknown: String,
+    /// Text shown while the source metadata is still being resolved.
+    pub loading: String,
     /// Destination field label.
     pub location: String,
     /// Folder picker button label.
@@ -61,6 +63,7 @@ pub fn show(
     focus: bool,
 ) -> DialogAction {
     let mut action = DialogAction::None;
+    let resolving = prompt.is_resolving();
     egui::Frame::new()
         .fill(theme.palette.surface)
         .inner_margin(theme.spacing.lg)
@@ -87,12 +90,15 @@ pub fn show(
                 ui.vertical(|ui| {
                     field_label(ui, &labels.file_name, theme);
                     let mut name = prompt.file_name.clone();
-                    let name_response = ui.add(
+                    // While the probe is in flight the name is not final yet:
+                    // it may still gain collision numbering, so edits are off.
+                    let name_response = ui.add_enabled(
+                        !resolving,
                         egui::TextEdit::singleline(&mut name)
                             .desired_width(name_width)
                             .hint_text(labels.file_name.clone()),
                     );
-                    if focus {
+                    if focus && !resolving {
                         name_response.request_focus();
                     }
                     if name_response.changed() {
@@ -103,7 +109,8 @@ pub fn show(
                 ui.vertical(|ui| {
                     field_label(ui, &labels.extension, theme);
                     let mut extension = prompt.extension.clone();
-                    let extension_response = ui.add(
+                    let extension_response = ui.add_enabled(
+                        !resolving,
                         egui::TextEdit::singleline(&mut extension).desired_width(extension_width),
                     );
                     if extension_response.changed() {
@@ -114,10 +121,17 @@ pub fn show(
             ui.add_space(theme.spacing.xs);
 
             field_label(ui, &labels.size, theme);
-            ui.label(RichText::new(size_text(
-                prompt.size_bytes,
-                &labels.size_unknown,
-            )));
+            ui.horizontal(|ui| {
+                if resolving {
+                    ui.spinner();
+                    ui.label(RichText::new(&labels.loading).color(theme.palette.muted));
+                } else {
+                    ui.label(RichText::new(size_text(
+                        prompt.size_bytes,
+                        &labels.size_unknown,
+                    )));
+                }
+            });
             ui.add_space(theme.spacing.xs);
 
             field_label(ui, &labels.location, theme);
@@ -141,13 +155,16 @@ pub fn show(
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add(crate::ui::common::primary_button(&labels.start))
+                        .add_enabled(!resolving, crate::ui::common::primary_button(&labels.start))
                         .clicked()
                     {
                         action = DialogAction::Start;
                     }
                     ui.add_space(theme.spacing.xs);
-                    if ui.button(&labels.add).clicked() {
+                    if ui
+                        .add_enabled(!resolving, egui::Button::new(&labels.add))
+                        .clicked()
+                    {
                         action = DialogAction::Add;
                     }
                 });

@@ -38,7 +38,8 @@ impl Command for OpenDownload {
 mod tests {
     use super::*;
     use crate::application::commands::start_download::StartDownload;
-    use crate::application::commands::test_support::fixture;
+    use crate::application::commands::test_support::{fixture, wait_for_state};
+    use crate::domain::download::DownloadState;
     use std::path::PathBuf;
 
     #[test]
@@ -46,11 +47,12 @@ mod tests {
         let test = fixture();
         let id = test
             .service
-            .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
+            .queue_download("https://example.test/a.img", PathBuf::from("a.img"))
             .expect("queued");
         StartDownload::new(id.clone())
             .execute(&test.context())
             .expect("start");
+        wait_for_state(&test, &id, DownloadState::Completed);
 
         OpenDownload::new(id)
             .execute(&test.context())

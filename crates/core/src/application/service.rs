@@ -1,8 +1,12 @@
-//! Download use cases: queueing, lifecycle transitions and transfer orchestration.
+//! Download use cases: queueing, configuration, lifecycle, metadata and
+//! transfer orchestration.
 
+mod commit;
+mod configuration;
 mod extension;
 mod helpers;
 mod lifecycle;
+mod metadata;
 mod model;
 mod orchestration;
 mod persistence;

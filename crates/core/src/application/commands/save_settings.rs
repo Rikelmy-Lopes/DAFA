@@ -32,6 +32,7 @@ mod tests {
     use super::*;
     use crate::application::commands::start_download::StartDownload;
     use crate::application::commands::test_support::{fixture, fixture_with, Gate, GateTransport};
+    use crate::domain::queue::MAX_CONCURRENT_DOWNLOADS;
     use std::path::PathBuf;
     use std::sync::{mpsc, Arc};
     use std::thread;
@@ -61,6 +62,63 @@ mod tests {
         };
 
         assert!(SaveSettings::new(config).execute(&test.context()).is_err());
+    }
+
+    #[test]
+    fn rejects_concurrency_above_maximum() {
+        let test = fixture();
+        let config = Config {
+            max_concurrent_downloads: MAX_CONCURRENT_DOWNLOADS + 1,
+            ..test.config.clone()
+        };
+
+        assert!(SaveSettings::new(config).execute(&test.context()).is_err());
+        assert_eq!(
+            test.settings
+                .current()
+                .expect("current")
+                .max_concurrent_downloads,
+            test.config.max_concurrent_downloads
+        );
+    }
+
+    #[test]
+    fn saves_the_speed_limit_and_applies_it_to_running_transfers() {
+        let gate = Arc::new(Gate::default());
+        let test = fixture_with(Arc::new(GateTransport(gate.clone())), Config::default());
+        let id = test
+            .service
+            .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
+            .expect("queued");
+        let context = test.context();
+        let worker = thread::spawn(move || StartDownload::new(id).execute(&context));
+        gate.wait_entered(1);
+
+        let config = Config {
+            download_speed_limit: 2 * 1024 * 1024,
+            ..test.config.clone()
+        };
+        SaveSettings::new(config)
+            .execute(&test.context())
+            .expect("save");
+
+        assert_eq!(
+            test.settings
+                .current()
+                .expect("settings")
+                .download_speed_limit,
+            2 * 1024 * 1024
+        );
+        assert_eq!(
+            test.service
+                .config()
+                .expect("service config")
+                .download_speed_limit,
+            2 * 1024 * 1024
+        );
+
+        gate.release();
+        worker.join().expect("join worker").expect("start");
     }
 
     #[test]

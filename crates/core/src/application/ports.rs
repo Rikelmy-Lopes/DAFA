@@ -1,6 +1,7 @@
 //! Ports required by the application and implemented by infrastructure.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use thiserror::Error;
@@ -85,7 +86,7 @@ pub trait DownloadTransport: Send + Sync {
 }
 
 /// Everything a transport needs to perform one transfer.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TransferRequest {
     /// Source URL.
     pub url: String,
@@ -93,6 +94,40 @@ pub struct TransferRequest {
     pub destination: std::path::PathBuf,
     /// Maximum number of segments to request.
     pub segment_count: usize,
+    /// Stable identifier used for bandwidth accounting.
+    pub download_id: DownloadId,
+    /// Shared bandwidth budget every active transfer registers with.
+    pub bandwidth: Arc<dyn BandwidthLimiter>,
+}
+
+impl std::fmt::Debug for TransferRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TransferRequest")
+            .field("url", &self.url)
+            .field("destination", &self.destination)
+            .field("segment_count", &self.segment_count)
+            .field("download_id", &self.download_id)
+            .finish()
+    }
+}
+
+/// Shared bandwidth budget for every active transfer.
+pub trait BandwidthLimiter: Send + Sync {
+    /// Registers a transfer so it participates in bandwidth sharing.
+    fn begin(&self, download: &DownloadId);
+
+    /// Stops sharing bandwidth for a transfer.
+    fn end(&self, download: &DownloadId);
+
+    /// Returns the current per-download share in bytes per second, zero for unlimited.
+    fn share(&self, download: &DownloadId) -> u64;
+
+    /// Blocks until `bytes` may be written, or returns false when cancelled.
+    fn acquire(&self, download: &DownloadId, bytes: u64, cancelled: &dyn Fn() -> bool) -> bool;
+
+    /// Replaces the global cap; zero means unlimited.
+    fn set_limit(&self, bytes_per_second: u64);
 }
 
 /// Summary of a completed transfer.
@@ -104,6 +139,8 @@ pub struct TransferOutcome {
     pub total: Option<u64>,
     /// Extension inferred from the response content type or file signature.
     pub extension: Option<String>,
+    /// Path actually published, which can differ when the requested path was taken.
+    pub destination: PathBuf,
 }
 
 /// Open handle that appends to a partial file without reopening it.
@@ -122,8 +159,16 @@ pub trait DownloadStorage: Send + Sync {
     fn reset(&self, destination: &Path) -> Result<(), StorageError>;
     /// Opens the partial file for appending, creating it when missing.
     fn open_writer(&self, destination: &Path) -> Result<Box<dyn PartialWriter>, StorageError>;
-    /// Publishes the partial file at the destination path.
-    fn finalize(&self, destination: &Path) -> Result<(), StorageError>;
+    /// Returns the validator saved for the partial file, when one exists.
+    fn resume_validator(&self, destination: &Path) -> Result<Option<String>, StorageError>;
+    /// Saves the validator used by the next `If-Range` resume, or clears it for `None`.
+    fn save_resume_validator(
+        &self,
+        destination: &Path,
+        validator: Option<&str>,
+    ) -> Result<(), StorageError>;
+    /// Publishes the partial file without replacing an existing file, returning the path used.
+    fn finalize(&self, destination: &Path) -> Result<PathBuf, StorageError>;
     /// Deletes the partial file and any published destination.
     fn discard(&self, destination: &Path) -> Result<(), StorageError>;
     /// Returns a destination that is free on disk and not listed in `reserved`.
@@ -142,6 +187,33 @@ pub trait FileOpener: Send + Sync {
     fn open(&self, path: &Path) -> Result<(), OpenError>;
 }
 
+/// Data recovered from a persisted file, plus problems worth logging.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadReport<T> {
+    /// The data that could be recovered.
+    pub value: T,
+    /// Recoverable problems found while loading.
+    pub warnings: Vec<String>,
+}
+
+impl<T> LoadReport<T> {
+    /// Creates a report without recovery problems.
+    pub fn clean(value: T) -> Self {
+        Self {
+            value,
+            warnings: Vec::new(),
+        }
+    }
+
+    /// Creates a report with one recovery problem.
+    pub fn with_warning(value: T, warning: String) -> Self {
+        Self {
+            value,
+            warnings: vec![warning],
+        }
+    }
+}
+
 /// Download snapshot storage failure.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum DownloadRepositoryError {
@@ -158,8 +230,8 @@ pub enum DownloadRepositoryError {
 
 /// Persistent download list, kept separate from the configuration file.
 pub trait DownloadRepository: Send + Sync {
-    /// Loads every stored download. A missing file is an empty list.
-    fn load(&self) -> Result<Vec<DownloadSnapshot>, DownloadRepositoryError>;
+    /// Loads every recoverable download. A missing file is an empty list.
+    fn load(&self) -> Result<LoadReport<Vec<DownloadSnapshot>>, DownloadRepositoryError>;
     /// Replaces the stored list atomically.
     fn save(&self, downloads: &[DownloadSnapshot]) -> Result<(), DownloadRepositoryError>;
 }
@@ -167,7 +239,7 @@ pub trait DownloadRepository: Send + Sync {
 /// Persistent configuration storage.
 pub trait ConfigRepository: Send + Sync {
     /// Loads configuration, recovering to defaults when the file is malformed.
-    fn load(&self) -> Result<Config, ConfigError>;
+    fn load(&self) -> Result<LoadReport<Config>, ConfigError>;
     /// Saves configuration atomically.
     fn save(&self, config: &Config) -> Result<(), ConfigError>;
 }

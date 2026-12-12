@@ -40,6 +40,12 @@ impl fmt::Display for DownloadId {
 /// Lifecycle of one download.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownloadState {
+    /// Registered by the user and not yet started.
+    ///
+    /// The scheduler ignores it until an explicit start. If no transfer slot is
+    /// free, that start request queues it, so it waits as `Queued` instead of
+    /// staying `Added`. It stays distinct from a paused transfer.
+    Added,
     /// Waiting in the queue.
     Queued,
     /// Transfer in progress.
@@ -90,7 +96,7 @@ pub struct DownloadSnapshot {
 }
 
 impl Download {
-    /// Creates a queued download after validating its inputs.
+    /// Creates an added download after validating its inputs.
     pub fn new(
         id: DownloadId,
         url: impl Into<String>,
@@ -104,7 +110,7 @@ impl Download {
             id,
             url,
             destination,
-            state: DownloadState::Queued,
+            state: DownloadState::Added,
             downloaded: 0,
             total: None,
             last_error: None,
@@ -234,15 +240,8 @@ impl Download {
         self.last_error.as_deref()
     }
 
-    /// Moves a queued download into the running state.
+    /// Moves a queued or added download into the running state.
     pub fn start(&mut self) -> Result<(), DomainError> {
-        if self.state != DownloadState::Queued {
-            return Err(DomainError::InvalidTransition {
-                id: self.id.clone(),
-                from: self.state,
-                to: DownloadState::Running,
-            });
-        }
         self.transition(DownloadState::Running)
     }
 
@@ -252,6 +251,9 @@ impl Download {
     }
 
     /// Moves a paused download back into the running state.
+    ///
+    /// `start` also accepts `Added` and `Queued`; `resume` does not, so the
+    /// source state is checked here before the shared transition table.
     pub fn resume(&mut self) -> Result<(), DomainError> {
         if self.state != DownloadState::Paused {
             return Err(DomainError::InvalidTransition {
@@ -286,7 +288,17 @@ impl Download {
     }
 
     /// Returns a failed or paused download to the queue.
+    ///
+    /// `queue` is the general move and also accepts `Added`; `requeue` means
+    /// retry, so it only accepts `Failed` and `Paused`.
     pub fn requeue(&mut self) -> Result<(), DomainError> {
+        if !matches!(self.state, DownloadState::Failed | DownloadState::Paused) {
+            return Err(DomainError::InvalidTransition {
+                id: self.id.clone(),
+                from: self.state,
+                to: DownloadState::Queued,
+            });
+        }
         self.transition(DownloadState::Queued)?;
         self.last_error = None;
         self.elapsed = Duration::ZERO;
@@ -294,7 +306,7 @@ impl Download {
         Ok(())
     }
 
-    /// Moves a paused download back to the waiting queue, keeping its progress.
+    /// Moves an added or paused download into the waiting queue, keeping progress.
     pub fn queue(&mut self) -> Result<(), DomainError> {
         self.transition(DownloadState::Queued)
     }
@@ -323,28 +335,58 @@ impl Download {
         Ok(())
     }
 
+    /// Replaces the recorded progress with a value read from the partial file.
+    ///
+    /// Unlike [`Download::record_progress`], the new value may be smaller: the
+    /// bytes on disk are authoritative, so a deleted partial file resets the
+    /// progress before the transfer restarts from zero.
+    pub fn reset_progress(&mut self, downloaded: u64) -> Result<(), DomainError> {
+        if let Some(total) = self.total {
+            if downloaded > total {
+                return Err(DomainError::InvalidProgress {
+                    downloaded,
+                    total: Some(total),
+                });
+            }
+        }
+        self.downloaded = downloaded;
+        Ok(())
+    }
+
     /// Returns true when the download can be removed from the queue.
     pub fn can_remove(&self) -> bool {
         self.state != DownloadState::Running
     }
 
     fn transition(&mut self, next: DownloadState) -> Result<(), DomainError> {
-        let allowed = matches!(
-            (self.state, next),
-            (DownloadState::Queued, DownloadState::Running)
-                | (DownloadState::Queued, DownloadState::Paused)
-                | (DownloadState::Running, DownloadState::Paused)
-                | (DownloadState::Paused, DownloadState::Running)
-                | (DownloadState::Running, DownloadState::Completed)
-                | (DownloadState::Running, DownloadState::Failed)
-                | (DownloadState::Paused, DownloadState::Failed)
-                | (DownloadState::Queued, DownloadState::Cancelled)
-                | (DownloadState::Running, DownloadState::Cancelled)
-                | (DownloadState::Paused, DownloadState::Cancelled)
-                | (DownloadState::Failed, DownloadState::Cancelled)
-                | (DownloadState::Failed, DownloadState::Queued)
-                | (DownloadState::Paused, DownloadState::Queued)
-        );
+        let allowed = match self.state {
+            DownloadState::Added => matches!(
+                next,
+                DownloadState::Running | DownloadState::Cancelled | DownloadState::Queued
+            ),
+            DownloadState::Queued => matches!(
+                next,
+                DownloadState::Running | DownloadState::Paused | DownloadState::Cancelled
+            ),
+            DownloadState::Running => matches!(
+                next,
+                DownloadState::Paused
+                    | DownloadState::Completed
+                    | DownloadState::Failed
+                    | DownloadState::Cancelled
+            ),
+            DownloadState::Paused => matches!(
+                next,
+                DownloadState::Running
+                    | DownloadState::Failed
+                    | DownloadState::Cancelled
+                    | DownloadState::Queued
+            ),
+            DownloadState::Failed => {
+                matches!(next, DownloadState::Queued | DownloadState::Cancelled)
+            }
+            DownloadState::Completed | DownloadState::Cancelled => false,
+        };
 
         if !allowed {
             return Err(DomainError::InvalidTransition {
@@ -374,8 +416,99 @@ mod tests {
         .expect("valid download")
     }
 
+    fn download_in(state: DownloadState) -> Download {
+        let mut download = download();
+        match state {
+            DownloadState::Added => {}
+            DownloadState::Paused => {
+                download.start().expect("start");
+                download.pause().expect("pause");
+            }
+            DownloadState::Queued => {
+                download.start().expect("start");
+                download.pause().expect("pause");
+                download.queue().expect("queue");
+            }
+            DownloadState::Running => {
+                download.start().expect("start");
+            }
+            DownloadState::Completed => {
+                download.start().expect("start");
+                download.complete().expect("complete");
+            }
+            DownloadState::Failed => {
+                download.start().expect("start");
+                download.fail("test failure").expect("fail");
+            }
+            DownloadState::Cancelled => {
+                download.start().expect("start");
+                download.cancel().expect("cancel");
+            }
+        }
+        download
+    }
+
     #[test]
-    fn queued_download_starts_and_completes() {
+    fn transition_table_allows_exactly_the_documented_pairs() {
+        use crate::domain::errors::DomainError;
+
+        let allowed = [
+            (DownloadState::Added, DownloadState::Running),
+            (DownloadState::Added, DownloadState::Queued),
+            (DownloadState::Added, DownloadState::Cancelled),
+            (DownloadState::Queued, DownloadState::Running),
+            (DownloadState::Queued, DownloadState::Paused),
+            (DownloadState::Queued, DownloadState::Cancelled),
+            (DownloadState::Running, DownloadState::Paused),
+            (DownloadState::Running, DownloadState::Completed),
+            (DownloadState::Running, DownloadState::Failed),
+            (DownloadState::Running, DownloadState::Cancelled),
+            (DownloadState::Paused, DownloadState::Running),
+            (DownloadState::Paused, DownloadState::Failed),
+            (DownloadState::Paused, DownloadState::Cancelled),
+            (DownloadState::Paused, DownloadState::Queued),
+            (DownloadState::Failed, DownloadState::Queued),
+            (DownloadState::Failed, DownloadState::Cancelled),
+        ];
+        let states = [
+            DownloadState::Added,
+            DownloadState::Queued,
+            DownloadState::Running,
+            DownloadState::Paused,
+            DownloadState::Completed,
+            DownloadState::Failed,
+            DownloadState::Cancelled,
+        ];
+
+        for from in states {
+            for to in states {
+                let mut download = download_in(from);
+                let result = download.transition(to);
+                match result {
+                    Ok(()) => assert!(
+                        allowed.contains(&(from, to)),
+                        "{from:?} -> {to:?} should be rejected"
+                    ),
+                    Err(DomainError::InvalidTransition {
+                        from: actual_from,
+                        to: actual_to,
+                        ..
+                    }) => {
+                        assert!(
+                            !allowed.contains(&(from, to)),
+                            "{from:?} -> {to:?} should be allowed"
+                        );
+                        assert_eq!(actual_from, from);
+                        assert_eq!(actual_to, to);
+                    }
+                    Err(error) => panic!("unexpected error for {from:?} -> {to:?}: {error}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn added_download_starts_and_completes() {
         let mut download = download();
 
         download.start().expect("start");
@@ -414,6 +547,46 @@ mod tests {
         assert!(download.record_progress(21, Some(20)).is_err());
         assert_eq!(download.downloaded(), 10);
         assert_eq!(download.total(), Some(20));
+    }
+
+    #[test]
+    fn reset_progress_can_lower_the_recorded_value() {
+        let mut download = download();
+        download.start().expect("start");
+        download.record_progress(8, Some(20)).expect("progress");
+
+        download.reset_progress(3).expect("reset");
+
+        assert_eq!(download.downloaded(), 3);
+        assert_eq!(download.total(), Some(20));
+    }
+
+    #[test]
+    fn reset_progress_rejects_more_than_the_total() {
+        let mut download = download();
+        download.start().expect("start");
+        download.record_progress(8, Some(20)).expect("progress");
+
+        assert!(download.reset_progress(21).is_err());
+        assert_eq!(download.downloaded(), 8);
+    }
+
+    #[test]
+    fn added_download_can_queue_without_starting() {
+        let mut download = download();
+
+        download.queue().expect("queue");
+
+        assert_eq!(download.state(), DownloadState::Queued);
+        assert_eq!(download.downloaded(), 0);
+    }
+
+    #[test]
+    fn added_download_cannot_be_requeued() {
+        let mut download = download();
+
+        assert!(download.requeue().is_err());
+        assert_eq!(download.state(), DownloadState::Added);
     }
 
     #[test]
@@ -514,12 +687,46 @@ mod tests {
     }
 
     #[test]
-    fn queued_download_snapshot_is_saved_as_paused() {
+    fn added_download_snapshot_is_saved_as_added() {
         let download = download();
 
         let snapshot = download.snapshot(SystemTime::UNIX_EPOCH);
 
-        assert_eq!(snapshot.state, DownloadState::Paused);
+        assert_eq!(snapshot.state, DownloadState::Added);
+    }
+
+    #[test]
+    fn restored_added_download_stays_added() {
+        let snapshot = DownloadSnapshot {
+            id: DownloadId::new("dl-1").expect("valid id"),
+            url: "https://example.test/file.bin".to_owned(),
+            destination: PathBuf::from("file.bin"),
+            state: DownloadState::Added,
+            downloaded: 0,
+            total: None,
+            last_error: None,
+            elapsed: Duration::ZERO,
+        };
+
+        let download = Download::restore(snapshot).expect("restore");
+
+        assert_eq!(download.state(), DownloadState::Added);
+    }
+
+    #[test]
+    fn added_download_can_be_cancelled() {
+        let mut download = download();
+
+        download.cancel().expect("cancel");
+
+        assert_eq!(download.state(), DownloadState::Cancelled);
+    }
+
+    #[test]
+    fn added_download_cannot_be_resumed() {
+        let mut download = download();
+
+        assert!(download.resume().is_err());
     }
 
     #[test]

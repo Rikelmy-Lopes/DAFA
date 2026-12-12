@@ -1,7 +1,6 @@
-//! Graceful shutdown: stop new work, drain active transfers and persist the list.
+//! Graceful shutdown: stop new work, signal active transfers and persist the list.
 
 use std::sync::atomic::Ordering;
-use std::time::Instant;
 
 use crate::application::errors::ApplicationError;
 use crate::domain::download::DownloadState;
@@ -10,41 +9,24 @@ use super::model::DownloadService;
 use super::transfer::StopIntent;
 
 impl DownloadService {
-    /// Stops new work, waits for active transfers and saves the download list.
+    /// Stops new work, signals active transfers to stop, pauses them and saves the download list.
     ///
     /// Active transfers keep their partial files. Their downloads move to paused,
     /// which is the state a restart restores anyway, so no work is lost.
+    /// Does not wait for transfers to become idle; they stop asynchronously.
     pub fn shutdown(&self) -> Result<(), ApplicationError> {
         self.inner.stopping.store(true, Ordering::SeqCst);
-        let slots = {
+        {
             let mut state = self.state()?;
             state.pending.clear();
-            drop(state);
             let controls = self.controls()?;
             for control in controls.values() {
                 control.stop(StopIntent::Keep);
             }
-            self.transfers()?.values().cloned().collect::<Vec<_>>()
-        };
-        self.wait_for_idle(&slots);
+        }
         self.pause_running();
         self.persist();
         Ok(())
-    }
-
-    fn wait_for_idle(&self, slots: &[std::sync::Arc<super::transfer::TransferSlot>]) {
-        let start = Instant::now();
-        let timeout = self.inner.ports.transfer_wait_timeout;
-        for slot in slots {
-            let remaining = timeout.saturating_sub(start.elapsed());
-            if !slot.wait_idle(remaining) {
-                self.inner
-                    .ports
-                    .logger
-                    .warn("a transfer did not stop before shutdown completed");
-                return;
-            }
-        }
     }
 
     fn pause_running(&self) {

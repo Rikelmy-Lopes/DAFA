@@ -7,10 +7,12 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::application::config::{Config, ConfigError, LogLevel, ThemePreference};
-use crate::application::ports::ConfigRepository;
+use crate::application::ports::{ConfigRepository, LoadReport};
+use crate::infrastructure::backup::quarantine;
 
 const CONFIG_FILE_NAME: &str = "config.json";
 const TEMP_SUFFIX: &str = ".tmp";
+const FILE_LABEL: &str = "configuration";
 
 /// Reads and writes `config.json` atomically.
 pub struct JsonConfigRepository {
@@ -27,23 +29,29 @@ impl JsonConfigRepository {
     pub fn file_path(&self) -> PathBuf {
         self.directory.join(CONFIG_FILE_NAME)
     }
-
-    fn load_value(&self) -> Option<Value> {
-        let text = fs::read_to_string(self.file_path()).ok()?;
-        serde_json::from_str(&text).ok()
-    }
 }
 
 impl ConfigRepository for JsonConfigRepository {
-    fn load(&self) -> Result<Config, ConfigError> {
-        if !self.file_path().exists() {
+    fn load(&self) -> Result<LoadReport<Config>, ConfigError> {
+        let path = self.file_path();
+        if !path.exists() {
             let config = Config::default();
             self.save(&config)?;
-            return Ok(config);
+            return Ok(LoadReport::clean(config));
         }
-        match self.load_value() {
-            Some(value) => Ok(config_from_value(&value)),
-            None => Ok(Config::default()),
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                let warning = format!("could not read configuration; using defaults: {error}");
+                return Ok(LoadReport::with_warning(Config::default(), warning));
+            }
+        };
+        match serde_json::from_str::<Value>(&text) {
+            Ok(value) => Ok(LoadReport::clean(config_from_value(&value))),
+            Err(error) => {
+                let warning = quarantine(&path, FILE_LABEL, &error);
+                Ok(LoadReport::with_warning(Config::default(), warning))
+            }
         }
     }
 
@@ -100,6 +108,10 @@ fn config_from_value(value: &Value) -> Config {
         .get("log_level")
         .and_then(|level| serde_json::from_value::<LogLevel>(level.clone()).ok())
         .unwrap_or(defaults.log_level);
+    let download_speed_limit = value
+        .get("download_speed_limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(defaults.download_speed_limit);
 
     Config {
         locale,
@@ -107,8 +119,10 @@ fn config_from_value(value: &Value) -> Config {
         max_concurrent_downloads,
         segment_count,
         webview_enabled,
+        download_speed_limit,
         log_level,
     }
+    .sanitized()
 }
 
 fn positive_integer(value: Option<&Value>) -> Option<usize> {
@@ -133,7 +147,7 @@ mod tests {
     fn missing_file_is_created_with_defaults() {
         let (_directory, repository) = repository();
 
-        let config = repository.load().expect("load");
+        let config = repository.load().expect("load").value;
 
         assert_eq!(config, Config::default());
         assert!(repository.file_path().exists());
@@ -148,13 +162,15 @@ mod tests {
             max_concurrent_downloads: 5,
             segment_count: 8,
             webview_enabled: false,
+            download_speed_limit: 1024 * 1024,
             log_level: LogLevel::Debug,
         };
 
         repository.save(&config).expect("save");
-        let loaded = repository.load().expect("load");
+        let report = repository.load().expect("load");
 
-        assert_eq!(loaded, config);
+        assert_eq!(report.value, config);
+        assert!(report.warnings.is_empty());
     }
 
     #[test]
@@ -166,7 +182,7 @@ mod tests {
         )
         .expect("write");
 
-        let config = repository.load().expect("load");
+        let config = repository.load().expect("load").value;
 
         assert_eq!(config.locale, "de");
         assert_eq!(config.theme, ThemePreference::System);
@@ -175,11 +191,73 @@ mod tests {
     }
 
     #[test]
-    fn malformed_file_falls_back_to_defaults() {
+    fn concurrency_above_maximum_falls_back_to_default() {
         let (_directory, repository) = repository();
+        fs::write(
+            repository.file_path(),
+            format!(
+                r#"{{"locale":"en","theme":"dark","max_concurrent_downloads":{},"segment_count":6}}"#,
+                crate::domain::queue::MAX_CONCURRENT_DOWNLOADS + 1
+            ),
+        )
+        .expect("write");
+
+        let config = repository.load().expect("load").value;
+
+        assert_eq!(config.max_concurrent_downloads, 2);
+        assert_eq!(config.segment_count, 6);
+    }
+
+    #[test]
+    fn missing_speed_limit_defaults_to_unlimited() {
+        let (_directory, repository) = repository();
+        fs::write(
+            repository.file_path(),
+            r#"{"locale":"en","theme":"dark","max_concurrent_downloads":3,"segment_count":6,"webview_enabled":false,"log_level":"debug"}"#,
+        )
+        .expect("write");
+
+        let config = repository.load().expect("load").value;
+
+        assert_eq!(config.download_speed_limit, 0);
+    }
+
+    #[test]
+    fn non_preset_speed_limit_snaps_to_nearest_preset() {
+        let (_directory, repository) = repository();
+        fs::write(repository.file_path(), r#"{"download_speed_limit":12345}"#).expect("write");
+
+        let config = repository.load().expect("load").value;
+
+        assert_eq!(config.download_speed_limit, 128 * 1024);
+    }
+
+    #[test]
+    fn preset_speed_limit_loads() {
+        let (_directory, repository) = repository();
+        fs::write(
+            repository.file_path(),
+            r#"{"download_speed_limit":104857600}"#,
+        )
+        .expect("write");
+
+        let config = repository.load().expect("load").value;
+
+        assert_eq!(config.download_speed_limit, 100 * 1024 * 1024);
+    }
+
+    #[test]
+    fn malformed_file_is_backed_up_and_reported() {
+        let (directory, repository) = repository();
         fs::write(repository.file_path(), "not json").expect("write");
 
-        assert_eq!(repository.load().expect("load"), Config::default());
+        let report = repository.load().expect("load");
+
+        assert_eq!(report.value, Config::default());
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].contains("config.json.bak"));
+        assert!(!repository.file_path().exists());
+        assert!(directory.path().join("config.json.bak").exists());
     }
 
     #[test]
@@ -191,6 +269,9 @@ mod tests {
         )
         .expect("write");
 
-        assert_eq!(repository.load().expect("load"), Config::default());
+        let report = repository.load().expect("load");
+
+        assert_eq!(report.value, Config::default());
+        assert!(report.warnings.is_empty());
     }
 }

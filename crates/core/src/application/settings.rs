@@ -19,7 +19,11 @@ impl SettingsService {
         repository: Arc<dyn ConfigRepository>,
         logger: Arc<dyn Logger>,
     ) -> Result<Self, ApplicationError> {
-        let config = repository.load()?.sanitized();
+        let report = repository.load()?;
+        for warning in &report.warnings {
+            logger.warn(warning);
+        }
+        let config = report.value.sanitized();
         config.validate()?;
         Ok(Self {
             repository,
@@ -47,5 +51,41 @@ impl SettingsService {
         *current = config.clone();
         self.logger.info("configuration saved");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::application::commands::test_support::RecordingLogger;
+    use crate::application::config::ConfigError;
+    use crate::application::ports::LoadReport;
+
+    struct CorruptConfig;
+
+    impl ConfigRepository for CorruptConfig {
+        fn load(&self) -> Result<LoadReport<Config>, ConfigError> {
+            Ok(LoadReport::with_warning(
+                Config::default(),
+                "configuration is malformed".to_owned(),
+            ))
+        }
+
+        fn save(&self, _config: &Config) -> Result<(), ConfigError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn load_warnings_are_logged() {
+        let logger = Arc::new(RecordingLogger::default());
+
+        SettingsService::new(Arc::new(CorruptConfig), logger.clone()).expect("settings");
+
+        assert_eq!(
+            logger.warnings(),
+            vec!["configuration is malformed".to_owned()]
+        );
     }
 }

@@ -202,6 +202,23 @@ fn menu_items(
     id: &DownloadId,
 ) -> Vec<(RowIcon, &'static str, DownloadAction)> {
     match state {
+        DownloadState::Added => vec![
+            (
+                RowIcon::Play,
+                "downloads.menu.start",
+                DownloadAction::Start(id.clone()),
+            ),
+            (
+                RowIcon::Cancel,
+                "downloads.menu.cancel",
+                DownloadAction::Cancel(id.clone()),
+            ),
+            (
+                RowIcon::Remove,
+                "downloads.menu.remove",
+                DownloadAction::Remove(id.clone()),
+            ),
+        ],
         DownloadState::Queued => vec![
             (
                 RowIcon::Pause,
@@ -418,5 +435,25 @@ mod tests {
             name_width(400.0, &columns),
             (400.0 * columns.name_share).clamp(columns.name_min, columns.name_max)
         );
+    }
+
+    #[test]
+    fn queued_row_can_be_paused() {
+        let id = DownloadId::new("dl-1").expect("valid id");
+        let items = menu_items(DownloadState::Queued, &id);
+
+        assert!(items
+            .iter()
+            .any(|(_, _, action)| matches!(action, DownloadAction::Pause(pause) if pause == &id)));
+    }
+
+    #[test]
+    fn failed_row_offers_retry() {
+        let id = DownloadId::new("dl-1").expect("valid id");
+        let items = menu_items(DownloadState::Failed, &id);
+
+        assert!(items
+            .iter()
+            .any(|(_, _, action)| matches!(action, DownloadAction::Retry(retry) if retry == &id)));
     }
 }

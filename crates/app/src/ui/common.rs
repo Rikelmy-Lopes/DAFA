@@ -8,6 +8,7 @@ use crate::theme::Theme;
 /// Catalog key for a download state.
 pub fn state_key(state: DownloadState) -> &'static str {
     match state {
+        DownloadState::Added => "downloads.state.added",
         DownloadState::Queued => "downloads.state.queued",
         DownloadState::Running => "downloads.state.running",
         DownloadState::Paused => "downloads.state.paused",
@@ -24,7 +25,9 @@ pub fn state_color(state: DownloadState, theme: &Theme) -> Color32 {
         DownloadState::Paused => theme.palette.warning,
         DownloadState::Failed => theme.palette.danger,
         DownloadState::Running => theme.palette.accent,
-        DownloadState::Queued | DownloadState::Cancelled => theme.palette.muted,
+        DownloadState::Added | DownloadState::Queued | DownloadState::Cancelled => {
+            theme.palette.muted
+        }
     }
 }
 

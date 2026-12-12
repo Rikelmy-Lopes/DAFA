@@ -31,7 +31,9 @@ mod tests {
     use super::*;
     use crate::application::commands::cancel_download::CancelDownload;
     use crate::application::commands::start_download::StartDownload;
-    use crate::application::commands::test_support::{fixture, fixture_with, Gate, GateTransport};
+    use crate::application::commands::test_support::{
+        fixture, fixture_with, wait_until, Gate, GateTransport,
+    };
     use crate::application::config::Config;
     use crate::application::errors::ApplicationError;
     use crate::domain::download::DownloadState;
@@ -110,6 +112,19 @@ mod tests {
 
         gate.release();
         worker.join().expect("join").expect("start");
+        wait_until(
+            || {
+                test.storage
+                    .discarded
+                    .lock()
+                    .expect("lock")
+                    .iter()
+                    .filter(|path| path.as_path() == destination)
+                    .count()
+                    >= 2
+            },
+            "remove and the stale transfer to both discard",
+        );
 
         let discarded = test.storage.discarded.lock().expect("lock");
         assert_eq!(

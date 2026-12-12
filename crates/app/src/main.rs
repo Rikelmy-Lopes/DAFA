@@ -17,11 +17,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dafa_core::{
-    init_logging, AppPaths, Catalog, CommandContext, CommandDispatcher, ConfigRepository,
-    DownloadRepository, DownloadService, DownloadStorage, DownloadTransport, FsStorage,
-    HttpTransport, IdGenerator, JsonConfigRepository, JsonDownloadRepository, Logger, ServicePorts,
-    SettingsService, SystemClock, SystemFileOpener, TracingLogger, TranslationProvider,
-    UuidIdGenerator,
+    init_logging, AppPaths, BandwidthCoordinator, BandwidthLimiter, Catalog, CommandContext,
+    CommandDispatcher, ConfigRepository, DownloadRepository, DownloadService, DownloadStorage,
+    DownloadTransport, FsStorage, HttpTransport, IdGenerator, JsonConfigRepository,
+    JsonDownloadRepository, Logger, ServicePorts, SettingsService, SystemClock, SystemFileOpener,
+    TracingLogger, TranslationProvider, UuidIdGenerator,
 };
 use eframe::egui;
 
@@ -37,11 +37,11 @@ fn main() {
 fn run() -> Result<(), Box<dyn Error>> {
     let paths = AppPaths::discover()?;
     let repository = Arc::new(JsonConfigRepository::new(paths.config_dir().to_path_buf()));
-    let config = match repository.load() {
-        Ok(config) => config,
+    let (config, config_warnings) = match repository.load() {
+        Ok(report) => (report.value, report.warnings),
         Err(error) => {
             eprintln!("DAFA configuration unavailable, using defaults: {error}");
-            dafa_core::Config::default()
+            (dafa_core::Config::default(), Vec::new())
         }
     };
     let log_guard = match init_logging(&paths, config.log_level) {
@@ -52,6 +52,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     };
     let logger: Arc<dyn Logger> = Arc::new(TracingLogger);
+    for warning in &config_warnings {
+        logger.warn(warning);
+    }
     let catalog = Arc::new(Catalog::embedded()?);
     let settings = Arc::new(SettingsService::new(repository, logger.clone())?);
     let downloads: Arc<dyn DownloadRepository> =
@@ -65,11 +68,16 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     let current = settings.current()?;
     let title_locale = current.locale.clone();
+    let bandwidth: Arc<dyn BandwidthLimiter> = Arc::new(BandwidthCoordinator::new(
+        current.download_speed_limit,
+        Arc::clone(&clock),
+    ));
     let service = Arc::new(DownloadService::new(
         ServicePorts {
             transport,
             storage,
             clock,
+            bandwidth,
             ids,
             logger,
             downloads,

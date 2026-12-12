@@ -22,7 +22,7 @@ impl Command for ResumeDownload {
     }
 
     fn execute(&self, context: &CommandContext) -> Result<(), ApplicationError> {
-        context.downloads.resume(&self.id)
+        context.downloads.resume_async(&self.id)
     }
 }
 
@@ -32,11 +32,10 @@ mod tests {
     use crate::application::commands::pause_download::PauseDownload;
     use crate::application::commands::start_download::StartDownload;
     use crate::application::commands::test_support::{
-        fixture, fixture_with, fixture_with_timeout, Fixture, Gate, GateTransport, GatedTransport,
-        PanicOnceTransport,
+        fixture, fixture_with, fixture_with_timeout, wait_for_completion, wait_for_state, Fixture,
+        Gate, GateTransport, GatedTransport, PanicOnceTransport,
     };
     use crate::application::config::Config;
-    use crate::application::errors::ApplicationError;
     use crate::application::events::DomainEvent;
     use crate::domain::download::DownloadState;
     use std::path::PathBuf;
@@ -44,15 +43,18 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    /// Blocks until the service publishes the resumed event for the download.
+    /// Blocks until the service publishes the start event for the new run.
     ///
-    /// The event is emitted after the new cancellation flag is registered, so
-    /// waiting on it proves the paused transfer is already stale.
+    /// A queued resume starts from the queue, so the event may be
+    /// `DownloadStarted`. It is still emitted after the new cancellation flag
+    /// is registered, so waiting on it proves the paused transfer is stale.
     fn wait_for_resumed(test: &Fixture) {
         let deadline = Instant::now() + Duration::from_secs(2);
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
             match test.recv_event_timeout(remaining) {
-                Ok(DomainEvent::DownloadResumed { .. }) => return,
+                Ok(DomainEvent::DownloadResumed { .. } | DomainEvent::DownloadStarted { .. }) => {
+                    return;
+                }
                 Ok(_) => {}
                 Err(_) => break,
             }
@@ -61,7 +63,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_download_that_is_not_paused() {
+    fn rejects_an_added_download() {
         let test = fixture();
         let id = test
             .service
@@ -69,9 +71,13 @@ mod tests {
                 "https://example.test/a.bin",
                 std::path::PathBuf::from("a.bin"),
             )
-            .expect("queued");
+            .expect("added");
 
         assert!(ResumeDownload::new(id).execute(&test.context()).is_err());
+        assert_eq!(
+            test.service.list_downloads().expect("list")[0].state(),
+            DownloadState::Added
+        );
     }
 
     #[test]
@@ -125,6 +131,7 @@ mod tests {
         first_worker.join().expect("join first").expect("first");
         second_worker.join().expect("join second").expect("second");
         third_worker.join().expect("join third").expect("third");
+        wait_for_completion(&test, 3);
 
         // The pending resume runs as soon as one of the active transfers ends.
         let downloads = test.service.list_downloads().expect("list");
@@ -161,6 +168,7 @@ mod tests {
         wait_for_resumed(&test);
         start_worker.join().expect("join start").expect("start");
         resume_worker.join().expect("join resume").expect("resume");
+        wait_for_state(&test, &id, DownloadState::Completed);
 
         let discarded = test.storage.discarded.lock().expect("lock");
         assert!(!discarded.iter().any(|path| path == &destination));
@@ -235,18 +243,27 @@ mod tests {
             .execute(&test.context())
             .expect("pause");
 
-        let result = ResumeDownload::new(id).execute(&test.context());
+        let result = ResumeDownload::new(id.clone()).execute(&test.context());
 
-        assert!(matches!(
-            result,
-            Err(ApplicationError::PreviousTransferStillRunning)
-        ));
-        assert_eq!(
-            test.service.list_downloads().expect("list")[0].state(),
-            DownloadState::Paused
+        assert!(result.is_ok(), "a fire-and-forget resume reports no error");
+        // Let the timed-out claim run before releasing the old transfer. The
+        // download must stay queued and start once the slot is free.
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            !test
+                .logger
+                .warnings()
+                .iter()
+                .any(|warning| warning.contains("skipped a queued start")),
+            "a start that cannot reserve its slot must stay queued instead of being skipped"
         );
         gate.release();
         start_worker.join().expect("join start").expect("start");
+        wait_for_completion(&test, 1);
+        assert_eq!(
+            test.service.list_downloads().expect("list")[0].state(),
+            DownloadState::Completed
+        );
     }
 
     #[test]
@@ -256,18 +273,18 @@ mod tests {
             .service
             .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
             .expect("queued");
-        let start_context = test.context();
+        let service = test.service.clone();
         let start_id = id.clone();
-        let start_worker =
-            thread::spawn(move || StartDownload::new(start_id).execute(&start_context));
+        let start_worker = thread::spawn(move || service.start(&start_id));
         assert!(start_worker.join().is_err());
 
         PauseDownload::new(id.clone())
             .execute(&test.context())
             .expect("pause");
-        ResumeDownload::new(id)
+        ResumeDownload::new(id.clone())
             .execute(&test.context())
             .expect("resume after panic");
+        wait_for_state(&test, &id, DownloadState::Completed);
 
         assert_eq!(
             test.service.list_downloads().expect("list")[0].state(),
