@@ -1,6 +1,7 @@
 //! Blocking HTTP transport with range-based resume and cancellation.
 
 use std::io::Read;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -112,67 +113,55 @@ impl HttpTransport {
             .map_err(network_failure)?;
         Ok(Self { client, storage })
     }
-}
 
-impl DownloadTransport for HttpTransport {
-    fn probe_metadata(&self, url: &str) -> Result<SourceMetadata, TransportError> {
-        // Probe with the same method as the transfer. A server may answer HEAD
-        // through a different redirect chain than GET, so a HEAD probe can
-        // report the size of an error page instead of the file.
-        let ranged = self
-            .client
-            .get(url)
-            .header(RANGE, "bytes=0-0")
-            .send()
-            .map_err(network_failure)?;
-        let ranged_metadata = metadata_from_headers(ranged.headers());
-        match classify_probe(ranged.status(), ranged.headers()) {
-            ProbeResponse::Size(size) => return Ok(ranged_metadata.with_size(Some(size))),
-            ProbeResponse::Failed(status) => return Err(TransportError::HttpStatus(status)),
-            ProbeResponse::Fallback => {}
-        }
-
-        // Servers that reject ranges still answer HEAD with the file size.
-        let head = self.client.head(url).send().map_err(network_failure)?;
-        let head_metadata = metadata_from_headers(head.headers());
-        match classify_probe(head.status(), head.headers()) {
-            ProbeResponse::Size(size) => Ok(head_metadata.with_size(Some(size))),
-            ProbeResponse::Failed(status) => Err(TransportError::HttpStatus(status)),
-            ProbeResponse::Fallback => Ok(head_metadata),
-        }
-    }
-
-    fn download(
-        &self,
-        request: &TransferRequest,
-        on_progress: &mut dyn FnMut(u64, Option<u64>),
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<TransferOutcome, TransportError> {
-        // The range request resumes a partial file. The requested segment count is
-        // recorded in configuration and reserved for the segmented implementation.
+    /// Reads the partial size and validator that a resume must match.
+    fn resolve_resume(&self, destination: &Path) -> Result<Resume, TransportError> {
         let existing = self
             .storage
-            .existing_len(&request.destination)
+            .existing_len(destination)
             .map_err(transport_storage)?;
         let validator = if existing > 0 {
             self.storage
-                .resume_validator(&request.destination)
+                .resume_validator(destination)
                 .map_err(transport_storage)?
         } else {
             None
         };
+        Ok(Resume {
+            existing,
+            validator,
+        })
+    }
+
+    /// Builds the request, adding the range and validator for a partial file.
+    fn build_resume_request(
+        &self,
+        request: &TransferRequest,
+        resume: &Resume,
+    ) -> reqwest::blocking::RequestBuilder {
+        // The range request resumes a partial file. The requested segment count is
+        // recorded in configuration and reserved for the segmented implementation.
         let mut builder = self.client.get(&request.url);
-        if existing > 0 {
-            builder = builder.header(RANGE, format!("bytes={existing}-"));
-            if let Some(validator) = &validator {
+        if resume.existing > 0 {
+            builder = builder.header(RANGE, format!("bytes={}-", resume.existing));
+            if let Some(validator) = &resume.validator {
                 builder = builder.header(IF_RANGE, validator);
             }
         }
-        let mut response = builder.send().map_err(network_failure)?;
+        builder
+    }
+
+    /// Checks the response status and range against the saved resume state.
+    fn validate_response(
+        &self,
+        request: &TransferRequest,
+        response: reqwest::blocking::Response,
+        resume: &Resume,
+    ) -> Result<Validated, TransportError> {
         let status = response.status();
-        if status == StatusCode::RANGE_NOT_SATISFIABLE && existing > 0 {
+        if status == StatusCode::RANGE_NOT_SATISFIABLE && resume.existing > 0 {
             let current_validator = validator_from_headers(response.headers());
-            if validators_conflict(validator.as_deref(), current_validator.as_deref()) {
+            if validators_conflict(resume.validator.as_deref(), current_validator.as_deref()) {
                 self.storage
                     .reset(&request.destination)
                     .map_err(transport_storage)?;
@@ -180,17 +169,14 @@ impl DownloadTransport for HttpTransport {
                     "remote file changed since the partial download started".to_owned(),
                 ));
             }
-            if resume_is_complete(response.headers(), existing) {
-                let destination = self
-                    .storage
-                    .finalize(&request.destination)
-                    .map_err(transport_storage)?;
-                return Ok(TransferOutcome {
-                    downloaded: existing,
-                    total: Some(existing),
-                    extension: None,
-                    destination,
-                });
+            if resume_is_complete(response.headers(), resume.existing) {
+                let outcome = self.publish_completed_file(
+                    request,
+                    resume.existing,
+                    Some(resume.existing),
+                    None,
+                )?;
+                return Ok(Validated::Complete(outcome));
             }
             self.storage
                 .reset(&request.destination)
@@ -203,32 +189,13 @@ impl DownloadTransport for HttpTransport {
             return Err(TransportError::HttpStatus(status.as_u16()));
         }
 
-        let resuming = existing > 0 && status == StatusCode::PARTIAL_CONTENT;
-        let mut offset = if resuming {
-            let start = response
-                .headers()
-                .get(CONTENT_RANGE)
-                .and_then(|value| value.to_str().ok())
-                .and_then(parse_content_range_start);
-            if start != Some(existing) {
-                self.storage
-                    .reset(&request.destination)
-                    .map_err(transport_storage)?;
-                return Err(TransportError::Network(
-                    "resume response does not start at the requested offset".to_owned(),
-                ));
-            }
-            existing
-        } else {
-            self.storage
-                .reset(&request.destination)
-                .map_err(transport_storage)?;
-            0
-        };
-
+        let offset = self.resolve_resume_offset(request, status, response.headers(), resume)?;
         let total = response_total(response.headers(), offset);
         let response_validator = validator_from_headers(response.headers());
-        if resuming && validators_conflict(validator.as_deref(), response_validator.as_deref()) {
+        if resume.existing > 0
+            && status == StatusCode::PARTIAL_CONTENT
+            && validators_conflict(resume.validator.as_deref(), response_validator.as_deref())
+        {
             self.storage
                 .reset(&request.destination)
                 .map_err(transport_storage)?;
@@ -236,15 +203,81 @@ impl DownloadTransport for HttpTransport {
                 "remote file changed since the partial download started".to_owned(),
             ));
         }
-        self.storage
-            .save_resume_validator(&request.destination, response_validator.as_deref())
-            .map_err(transport_storage)?;
         let header_extension = response
             .headers()
             .get(CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .and_then(content_type_extension)
             .map(str::to_owned);
+
+        Ok(Validated::Stream(ValidatedResponse {
+            response,
+            status,
+            offset,
+            total,
+            validator: response_validator,
+            header_extension,
+        }))
+    }
+
+    /// Returns the offset the body starts at, resetting a stale partial file.
+    fn resolve_resume_offset(
+        &self,
+        request: &TransferRequest,
+        status: StatusCode,
+        headers: &reqwest::header::HeaderMap,
+        resume: &Resume,
+    ) -> Result<u64, TransportError> {
+        if resume.existing > 0 && status == StatusCode::PARTIAL_CONTENT {
+            let start = headers
+                .get(CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_content_range_start);
+            if start != Some(resume.existing) {
+                self.storage
+                    .reset(&request.destination)
+                    .map_err(transport_storage)?;
+                return Err(TransportError::Network(
+                    "resume response does not start at the requested offset".to_owned(),
+                ));
+            }
+            Ok(resume.existing)
+        } else {
+            self.storage
+                .reset(&request.destination)
+                .map_err(transport_storage)?;
+            Ok(0)
+        }
+    }
+
+    /// Saves the validator the next resume must match.
+    fn persist_response_validator(
+        &self,
+        destination: &Path,
+        validator: Option<&str>,
+    ) -> Result<(), TransportError> {
+        self.storage
+            .save_resume_validator(destination, validator)
+            .map_err(transport_storage)
+    }
+
+    /// Streams the body into the partial file and publishes it when complete.
+    fn stream_body(
+        &self,
+        request: &TransferRequest,
+        validated: ValidatedResponse,
+        on_progress: &mut dyn FnMut(u64, Option<u64>),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<TransferOutcome, TransportError> {
+        let ValidatedResponse {
+            mut response,
+            status,
+            offset: start,
+            total,
+            header_extension,
+            ..
+        } = validated;
+        let mut offset = start;
         let mut sniffer = ExtensionSniffer::new(header_extension, offset);
         let mut buffer = vec![0_u8; CHUNK_SIZE];
         let mut writer = self
@@ -299,19 +332,102 @@ impl DownloadTransport for HttpTransport {
             }
         }
         if status.is_success() {
-            let destination = self
-                .storage
-                .finalize(&request.destination)
-                .map_err(transport_storage)?;
-            Ok(TransferOutcome {
-                downloaded: offset,
-                total,
-                extension: sniffer.into_extension(),
-                destination,
-            })
+            self.publish_completed_file(request, offset, total, sniffer.into_extension())
         } else {
             Err(TransportError::HttpStatus(status.as_u16()))
         }
+    }
+
+    /// Publishes the partial file and returns the transfer summary.
+    fn publish_completed_file(
+        &self,
+        request: &TransferRequest,
+        downloaded: u64,
+        total: Option<u64>,
+        extension: Option<String>,
+    ) -> Result<TransferOutcome, TransportError> {
+        let destination = self
+            .storage
+            .finalize(&request.destination)
+            .map_err(transport_storage)?;
+        Ok(TransferOutcome {
+            downloaded,
+            total,
+            extension,
+            destination,
+        })
+    }
+}
+
+/// Bytes on disk for a partial file and the validator describing them.
+struct Resume {
+    existing: u64,
+    validator: Option<String>,
+}
+
+/// A response accepted for streaming, including the offset and total it reports.
+struct ValidatedResponse {
+    response: reqwest::blocking::Response,
+    status: StatusCode,
+    offset: u64,
+    total: Option<u64>,
+    validator: Option<String>,
+    header_extension: Option<String>,
+}
+
+/// Outcome of validating a response before its body is streamed.
+enum Validated {
+    /// The body can be appended to the partial file.
+    Stream(ValidatedResponse),
+    /// The partial file already holds the whole remote file.
+    Complete(TransferOutcome),
+}
+
+impl DownloadTransport for HttpTransport {
+    fn probe_metadata(&self, url: &str) -> Result<SourceMetadata, TransportError> {
+        // Probe with the same method as the transfer. A server may answer HEAD
+        // through a different redirect chain than GET, so a HEAD probe can
+        // report the size of an error page instead of the file.
+        let ranged = self
+            .client
+            .get(url)
+            .header(RANGE, "bytes=0-0")
+            .send()
+            .map_err(network_failure)?;
+        let ranged_metadata = metadata_from_headers(ranged.headers());
+        match classify_probe(ranged.status(), ranged.headers()) {
+            ProbeResponse::Size(size) => return Ok(ranged_metadata.with_size(Some(size))),
+            ProbeResponse::Failed(status) => return Err(TransportError::HttpStatus(status)),
+            ProbeResponse::Fallback => {}
+        }
+
+        // Servers that reject ranges still answer HEAD with the file size.
+        let head = self.client.head(url).send().map_err(network_failure)?;
+        let head_metadata = metadata_from_headers(head.headers());
+        match classify_probe(head.status(), head.headers()) {
+            ProbeResponse::Size(size) => Ok(head_metadata.with_size(Some(size))),
+            ProbeResponse::Failed(status) => Err(TransportError::HttpStatus(status)),
+            ProbeResponse::Fallback => Ok(head_metadata),
+        }
+    }
+
+    fn download(
+        &self,
+        request: &TransferRequest,
+        on_progress: &mut dyn FnMut(u64, Option<u64>),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<TransferOutcome, TransportError> {
+        let resume = self.resolve_resume(&request.destination)?;
+        let response = self
+            .build_resume_request(request, &resume)
+            .send()
+            .map_err(network_failure)?;
+        let validated = match self.validate_response(request, response, &resume)? {
+            Validated::Complete(outcome) => return Ok(outcome),
+            Validated::Stream(validated) => validated,
+        };
+        self.persist_response_validator(&request.destination, validated.validator.as_deref())?;
+        self.stream_body(request, validated, on_progress, cancelled)
     }
 }
 
@@ -496,6 +612,8 @@ fn classify_probe(status: StatusCode, headers: &reqwest::header::HeaderMap) -> P
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::FsStorage;
+    use std::sync::Mutex;
 
     #[test]
     fn content_range_total_is_parsed() {
@@ -654,6 +772,318 @@ mod tests {
         assert_eq!(reports.len(), 8);
         assert_eq!(reports.first(), Some(&(16 * 1024, Some(256 * 1024))));
         assert_eq!(reports.last(), Some(&(15 * 16 * 1024, Some(256 * 1024))));
+    }
+
+    #[test]
+    fn response_validator_is_saved_for_the_next_resume() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let destination = dir.path().join("save-validator.bin");
+        seed_partial(&destination, &[0_u8; 4096], Some("\"old\""));
+        let transport = HttpTransport::new(Arc::new(FsStorage)).expect("transport");
+
+        transport
+            .persist_response_validator(&destination, Some("\"abc\""))
+            .expect("validator");
+
+        assert_eq!(
+            transport
+                .resolve_resume(&destination)
+                .expect("resume")
+                .validator
+                .as_deref(),
+            Some("\"abc\"")
+        );
+    }
+
+    #[test]
+    fn response_validator_can_be_cleared() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let destination = dir.path().join("clear-validator.bin");
+        seed_partial(&destination, &[0_u8; 4096], Some("\"old\""));
+        let transport = HttpTransport::new(Arc::new(FsStorage)).expect("transport");
+
+        transport
+            .persist_response_validator(&destination, None)
+            .expect("validator");
+
+        let resume = transport.resolve_resume(&destination).expect("resume");
+        assert_eq!(resume.existing, 4096);
+        assert_eq!(resume.validator, None);
+    }
+
+    #[test]
+    fn completed_file_is_published_with_the_summary() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let destination = dir.path().join("published.bin");
+        seed_partial(&destination, &[0_u8; 128], None);
+        let transport = HttpTransport::new(Arc::new(FsStorage)).expect("transport");
+        let request = test_request("https://example.test/file.bin", &destination);
+
+        let outcome = transport
+            .publish_completed_file(&request, 128, Some(128), Some("bin".to_owned()))
+            .expect("publish");
+
+        assert_eq!(outcome.downloaded, 128);
+        assert_eq!(outcome.total, Some(128));
+        assert_eq!(outcome.extension.as_deref(), Some("bin"));
+        assert_eq!(outcome.destination, destination);
+        assert!(destination.exists());
+    }
+
+    #[test]
+    fn resolve_resume_reads_the_partial_size_and_validator() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let destination = dir.path().join("resume-state.bin");
+        seed_partial(&destination, &[0_u8; 4096], Some("\"old\""));
+        let transport = HttpTransport::new(Arc::new(FsStorage)).expect("transport");
+
+        let resume = transport.resolve_resume(&destination).expect("resume");
+
+        assert_eq!(resume.existing, 4096);
+        assert_eq!(resume.validator.as_deref(), Some("\"old\""));
+    }
+
+    #[test]
+    fn partial_response_keeps_the_offset_and_validator() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let destination = dir.path().join("partial-match.bin");
+        seed_partial(&destination, &[0_u8; 4096], Some("\"old\""));
+        let transport = HttpTransport::new(Arc::new(FsStorage)).expect("transport");
+        let request = test_request("https://example.test/file.bin", &destination);
+        let resume = transport.resolve_resume(&destination).expect("resume");
+        let headers = headers(&[("content-range", "bytes 4096-7999/8000")]);
+
+        let offset = transport
+            .resolve_resume_offset(&request, StatusCode::PARTIAL_CONTENT, &headers, &resume)
+            .expect("offset");
+
+        assert_eq!(offset, 4096);
+        assert_eq!(
+            transport
+                .resolve_resume(&destination)
+                .expect("resume")
+                .validator
+                .as_deref(),
+            Some("\"old\"")
+        );
+    }
+
+    #[test]
+    fn partial_response_with_a_mismatched_start_resets_the_partial_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let destination = dir.path().join("partial-mismatch.bin");
+        seed_partial(&destination, &[0_u8; 4096], Some("\"old\""));
+        let transport = HttpTransport::new(Arc::new(FsStorage)).expect("transport");
+        let request = test_request("https://example.test/file.bin", &destination);
+        let resume = transport.resolve_resume(&destination).expect("resume");
+        let headers = headers(&[("content-range", "bytes 0-3999/4000")]);
+
+        let error = transport
+            .resolve_resume_offset(&request, StatusCode::PARTIAL_CONTENT, &headers, &resume)
+            .expect_err("offset");
+
+        assert!(matches!(error, TransportError::Network(_)));
+        assert_eq!(
+            transport
+                .resolve_resume(&destination)
+                .expect("resume")
+                .existing,
+            0
+        );
+    }
+
+    #[test]
+    fn full_response_resets_the_partial_file_and_starts_at_zero() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let destination = dir.path().join("full-response.bin");
+        seed_partial(&destination, &[0_u8; 4096], Some("\"old\""));
+        let transport = HttpTransport::new(Arc::new(FsStorage)).expect("transport");
+        let request = test_request("https://example.test/file.bin", &destination);
+        let resume = transport.resolve_resume(&destination).expect("resume");
+        let headers = headers(&[]);
+
+        let offset = transport
+            .resolve_resume_offset(&request, StatusCode::OK, &headers, &resume)
+            .expect("offset");
+
+        assert_eq!(offset, 0);
+        assert_eq!(
+            transport
+                .resolve_resume(&destination)
+                .expect("resume")
+                .existing,
+            0
+        );
+    }
+
+    #[test]
+    fn download_streams_a_fresh_body_and_publishes_it() {
+        let (url, seen, server) = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+            "/fresh.bin",
+        );
+        let dir = tempfile::tempdir().expect("temp dir");
+        let destination = dir.path().join("fresh.bin");
+        let transport = HttpTransport::new(Arc::new(FsStorage)).expect("transport");
+        let request = test_request(&url, &destination);
+        let mut progress = Vec::new();
+
+        let outcome = transport
+            .download(
+                &request,
+                &mut |offset, total| progress.push((offset, total)),
+                &|| false,
+            )
+            .expect("download");
+
+        assert_eq!(outcome.downloaded, 5);
+        assert_eq!(outcome.total, Some(5));
+        assert_eq!(std::fs::read(&destination).expect("file"), b"hello");
+        assert!(matches!(progress.last(), Some((5, Some(5)))));
+        let request = seen.lock().expect("seen").clone();
+        assert!(request.to_ascii_lowercase().contains("get /fresh.bin"));
+        assert!(!request.to_ascii_lowercase().contains("range:"));
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn download_resumes_from_the_partial_file() {
+        let (url, seen, server) = serve_once(
+            "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 5-9/10\r\nContent-Length: 5\r\nConnection: close\r\n\r\nworld",
+            "/resume.bin",
+        );
+        let dir = tempfile::tempdir().expect("temp dir");
+        let destination = dir.path().join("resume.bin");
+        seed_partial(&destination, b"hello", Some("\"v1\""));
+        let transport = HttpTransport::new(Arc::new(FsStorage)).expect("transport");
+        let request = test_request(&url, &destination);
+
+        let outcome = transport
+            .download(&request, &mut |_offset, _total| {}, &|| false)
+            .expect("download");
+
+        assert_eq!(outcome.downloaded, 10);
+        assert_eq!(outcome.total, Some(10));
+        assert_eq!(std::fs::read(&destination).expect("file"), b"helloworld");
+        let request = seen.lock().expect("seen").clone();
+        let lowered = request.to_ascii_lowercase();
+        assert!(lowered.contains("range: bytes=5-"));
+        assert!(lowered.contains("if-range: \"v1\""));
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn download_publishes_a_complete_partial_on_416() {
+        let (url, seen, server) = serve_once(
+            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */10\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "/complete.bin",
+        );
+        let dir = tempfile::tempdir().expect("temp dir");
+        let destination = dir.path().join("complete.bin");
+        seed_partial(&destination, b"0123456789", Some("\"v1\""));
+        let transport = HttpTransport::new(Arc::new(FsStorage)).expect("transport");
+        let request = test_request(&url, &destination);
+
+        let outcome = transport
+            .download(&request, &mut |_offset, _total| {}, &|| false)
+            .expect("download");
+
+        assert_eq!(outcome.downloaded, 10);
+        assert_eq!(outcome.total, Some(10));
+        assert_eq!(outcome.extension, None);
+        assert_eq!(std::fs::read(&destination).expect("file"), b"0123456789");
+        let request = seen.lock().expect("seen").clone();
+        let lowered = request.to_ascii_lowercase();
+        assert!(lowered.contains("range: bytes=10-"));
+        assert!(lowered.contains("if-range: \"v1\""));
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn download_resets_a_stale_partial_when_the_offset_exceeds_the_file() {
+        let (url, _seen, server) = serve_once(
+            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */20\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "/stale.bin",
+        );
+        let dir = tempfile::tempdir().expect("temp dir");
+        let destination = dir.path().join("stale.bin");
+        seed_partial(&destination, b"0123456789", Some("\"v1\""));
+        let transport = HttpTransport::new(Arc::new(FsStorage)).expect("transport");
+        let request = test_request(&url, &destination);
+
+        let error = transport
+            .download(&request, &mut |_offset, _total| {}, &|| false)
+            .expect_err("download");
+
+        assert!(matches!(error, TransportError::Network(_)));
+        assert_eq!(
+            transport
+                .resolve_resume(&destination)
+                .expect("resume")
+                .existing,
+            0
+        );
+        server.join().expect("server");
+    }
+
+    fn serve_once(
+        response: &'static str,
+        path: &str,
+    ) -> (String, Arc<Mutex<String>>, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}{}", listener.local_addr().expect("address"), path);
+        let seen = Arc::new(Mutex::new(String::new()));
+        let captured = Arc::clone(&seen);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut request = String::new();
+            reader.read_line(&mut request).expect("request line");
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).expect("header") == 0 || line == "\r\n" {
+                    break;
+                }
+                request.push_str(&line);
+            }
+            *captured.lock().expect("seen") = request;
+            stream.write_all(response.as_bytes()).expect("response");
+        });
+        (url, seen, server)
+    }
+
+    fn seed_partial(destination: &Path, contents: &[u8], validator: Option<&str>) {
+        let partial = FsStorage::partial_path(destination).expect("partial path");
+        std::fs::write(partial, contents).expect("partial file");
+        FsStorage
+            .save_resume_validator(destination, validator)
+            .expect("validator");
+    }
+
+    struct UnlimitedBandwidth;
+
+    impl BandwidthLimiter for UnlimitedBandwidth {
+        fn begin(&self, _: &DownloadId) {}
+        fn end(&self, _: &DownloadId) {}
+        fn share(&self, _: &DownloadId) -> u64 {
+            0
+        }
+        fn acquire(&self, _: &DownloadId, _: u64, _: &dyn Fn() -> bool) -> bool {
+            true
+        }
+        fn set_limit(&self, _: u64) {}
+    }
+
+    fn test_request(url: &str, destination: &Path) -> TransferRequest {
+        TransferRequest {
+            url: url.to_owned(),
+            destination: destination.to_owned(),
+            segment_count: 1,
+            download_id: DownloadId::from_generated("transport-test"),
+            bandwidth: Arc::new(UnlimitedBandwidth),
+        }
     }
 
     fn headers(entries: &[(&str, &str)]) -> reqwest::header::HeaderMap {
@@ -890,7 +1320,12 @@ mod tests {
                     }
                     Err(_) => return,
                 };
-                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                // The listener is nonblocking; accepted streams inherit that mode
+                // and would fail the blocking reads below with WouldBlock.
+                stream.set_nonblocking(false).expect("blocking");
+                let connection = stream.try_clone().expect("clone");
+                connection.set_nonblocking(false).expect("blocking");
+                let mut reader = BufReader::new(connection);
                 let mut request = String::new();
                 reader.read_line(&mut request).expect("request line");
                 loop {
