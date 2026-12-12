@@ -63,7 +63,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_download_that_is_not_paused() {
+    fn rejects_an_added_download() {
         let test = fixture();
         let id = test
             .service
@@ -71,9 +71,13 @@ mod tests {
                 "https://example.test/a.bin",
                 std::path::PathBuf::from("a.bin"),
             )
-            .expect("queued");
+            .expect("added");
 
         assert!(ResumeDownload::new(id).execute(&test.context()).is_err());
+        assert_eq!(
+            test.service.list_downloads().expect("list")[0].state(),
+            DownloadState::Added
+        );
     }
 
     #[test]

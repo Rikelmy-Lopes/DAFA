@@ -85,7 +85,7 @@ Reads use queries; writes use commands. The webview is a GUI adapter, not a core
 The queue owns ordering and concurrency. A download owns its state and progress. A link captured from the webview becomes a download request; it is not a separate long-lived domain entity.
 
 ```text
-Added -> Running (start) or Paused
+Added -> Running (start) or Paused, or Queued when the start waits
 Queued -> Running -> Completed
 Added/Queued/Running -> Paused -> Running
 Running/Paused -> Failed

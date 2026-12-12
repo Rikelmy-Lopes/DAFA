@@ -82,7 +82,11 @@ mod tests {
             .expect("second");
 
         let downloads = test.service.list_downloads().expect("list");
-        assert_eq!(downloads[1].state(), DownloadState::Added);
+        let waiting = downloads
+            .iter()
+            .find(|download| download.destination().ends_with("two.bin"))
+            .expect("second download");
+        assert_eq!(waiting.state(), DownloadState::Queued);
 
         gate.release();
         worker.join().expect("join").expect("first");

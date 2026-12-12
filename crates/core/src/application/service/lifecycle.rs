@@ -214,8 +214,9 @@ impl DownloadService {
 
     /// Adds a download to the pending queue once, keeping first-in-first-out order.
     ///
-    /// A paused download that waits for capacity becomes queued, so the row shows
-    /// the runtime queue state instead of paused.
+    /// A download that waits for capacity becomes `Queued`: an added download
+    /// leaves `Added`, and a paused download leaves `Paused`, so the row shows
+    /// the runtime queue state instead of the waiting state.
     fn enqueue_pending(
         &self,
         id: &DownloadId,
@@ -232,8 +233,13 @@ impl DownloadService {
             }
             PendingAction::Resume => {
                 ensure_expected_state(id, download.state(), PendingAction::Resume)?;
-                download.queue()?;
             }
+        }
+        if matches!(
+            download.state(),
+            DownloadState::Added | DownloadState::Paused
+        ) {
+            download.queue()?;
         }
         if !state.pending.iter().any(|pending| &pending.id == id) {
             state.pending.push_back(PendingStart {
@@ -621,7 +627,60 @@ mod tests {
     }
 
     #[test]
-    fn pending_entries_keep_request_order_and_stay_added() {
+    fn start_added_while_full_queues_it_and_runs_later() {
+        let gate = Arc::new(Gate::default());
+        let test = fixture_with(
+            Arc::new(GateTransport(gate.clone())),
+            Config {
+                max_concurrent_downloads: 1,
+                ..Config::default()
+            },
+        );
+        let running = test
+            .service
+            .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
+            .expect("running");
+        let waiting = test
+            .service
+            .queue_download("https://example.test/b.bin", PathBuf::from("b.bin"))
+            .expect("waiting");
+
+        let worker_service = test.service.clone();
+        let worker = thread::spawn(move || worker_service.start(&running));
+        gate.wait_entered(1);
+
+        test.service.start_async(&waiting).expect("start waiting");
+
+        let downloads = test.service.list_downloads().expect("list");
+        let waiting_download = downloads
+            .iter()
+            .find(|download| download.id() == &waiting)
+            .expect("waiting download");
+        assert_eq!(waiting_download.state(), DownloadState::Queued);
+        assert!(
+            test.service
+                .state()
+                .expect("state")
+                .pending
+                .iter()
+                .any(|pending| pending.id == waiting),
+            "the wait must be tracked as pending"
+        );
+
+        gate.release();
+        worker.join().expect("join").expect("start running");
+        wait_for_completion(&test, 2);
+
+        let downloads = test.service.list_downloads().expect("list");
+        let waiting_download = downloads
+            .iter()
+            .find(|download| download.id() == &waiting)
+            .expect("waiting download");
+        assert_eq!(waiting_download.state(), DownloadState::Completed);
+    }
+
+    #[test]
+    fn pending_entries_keep_request_order_and_stay_queued() {
         let (test, gate) = single_slot_gate();
         let first = test
             .service
@@ -650,7 +709,7 @@ mod tests {
             assert_eq!(pending, vec![second.clone(), third.clone()]);
             for entry in &state.pending {
                 let download = state.downloads.get(&entry.id).expect("tracked download");
-                assert_eq!(download.state(), DownloadState::Added);
+                assert_eq!(download.state(), DownloadState::Queued);
             }
         }
 

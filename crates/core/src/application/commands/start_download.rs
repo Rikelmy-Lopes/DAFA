@@ -100,20 +100,28 @@ mod tests {
         });
 
         gate.wait_entered(1);
-        let result = StartDownload::new(second).execute(&test.context());
+        let result = StartDownload::new(second.clone()).execute(&test.context());
 
         assert!(result.is_ok());
-        assert_eq!(
-            test.service.list_downloads().expect("list")[1].state(),
-            DownloadState::Added
-        );
+        let waiting = test
+            .service
+            .list_downloads()
+            .expect("list")
+            .into_iter()
+            .find(|download| download.id() == &second)
+            .expect("second download");
+        assert_eq!(waiting.state(), DownloadState::Queued);
         gate.release();
         worker.join().expect("join");
         wait_for_completion(&test, 2);
-        assert_eq!(
-            test.service.list_downloads().expect("list")[1].state(),
-            DownloadState::Completed
-        );
+        let waiting = test
+            .service
+            .list_downloads()
+            .expect("list")
+            .into_iter()
+            .find(|download| download.id() == &second)
+            .expect("second download");
+        assert_eq!(waiting.state(), DownloadState::Completed);
     }
 
     #[test]
