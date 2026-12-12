@@ -21,6 +21,7 @@ uuid = { version = "1.10", features = ["v4"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 dirs = "6.0"
 percent-encoding = "2.3"
+sha2 = { version = "0.10", features = ["std"] }
 eframe = "0.38"
 wry = "0.58"
 rfd = "0.15"

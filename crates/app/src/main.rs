@@ -19,8 +19,8 @@ use std::time::Duration;
 use dafa_core::{
     init_logging, AppPaths, BandwidthCoordinator, BandwidthLimiter, Catalog, CommandContext,
     CommandDispatcher, ConfigRepository, DownloadRepository, DownloadService, DownloadStorage,
-    DownloadTransport, FsStorage, HttpTransport, IdGenerator, JsonConfigRepository,
-    JsonDownloadRepository, Logger, ServicePorts, SettingsService, SystemClock, SystemFileOpener,
+    DownloadTransport, FsStorage, IdGenerator, JsonConfigRepository, JsonDownloadRepository,
+    Logger, ParallelHttpTransport, ServicePorts, SettingsService, SystemClock, SystemFileOpener,
     TracingLogger, TranslationProvider, UuidIdGenerator,
 };
 use eframe::egui;
@@ -61,7 +61,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         Arc::new(JsonDownloadRepository::new(paths.state_dir().to_path_buf()));
 
     let storage: Arc<dyn DownloadStorage> = Arc::new(FsStorage);
-    let transport: Arc<dyn DownloadTransport> = Arc::new(HttpTransport::new(storage.clone())?);
+    let transport: Arc<dyn DownloadTransport> =
+        Arc::new(ParallelHttpTransport::new(storage.clone())?);
     let clock: Arc<dyn dafa_core::Clock> = Arc::new(SystemClock);
     let ids: Arc<dyn IdGenerator> = Arc::new(UuidIdGenerator);
     let (event_sender, event_receiver) = mpsc::channel();

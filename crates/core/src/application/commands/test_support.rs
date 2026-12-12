@@ -14,7 +14,7 @@ use crate::application::events::DomainEvent;
 use crate::application::ports::{
     BandwidthLimiter, Clock, ConfigRepository, DownloadRepository, DownloadRepositoryError,
     DownloadStorage, DownloadTransport, FileOpener, IdGenerator, Logger, OpenError, PartialWriter,
-    StorageError, TransferOutcome, TransferRequest, TransportError,
+    RandomAccessWriter, StorageError, TransferOutcome, TransferRequest, TransportError,
 };
 use crate::application::rate_limiter::BandwidthCoordinator;
 use crate::application::service::{DownloadService, ServicePorts};
@@ -422,6 +422,18 @@ impl MemoryStorage {
     }
 }
 
+struct MemoryRandomAccessWriter;
+
+impl RandomAccessWriter for MemoryRandomAccessWriter {
+    fn write_at(&mut self, _offset: u64, _bytes: &[u8]) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
 impl DownloadStorage for MemoryStorage {
     fn existing_len(&self, destination: &Path) -> Result<u64, StorageError> {
         Ok(*self
@@ -439,6 +451,14 @@ impl DownloadStorage for MemoryStorage {
 
     fn open_writer(&self, _destination: &Path) -> Result<Box<dyn PartialWriter>, StorageError> {
         Ok(Box::new(MemoryWriter))
+    }
+
+    fn preallocate(
+        &self,
+        _destination: &Path,
+        _size: u64,
+    ) -> Result<Box<dyn RandomAccessWriter>, StorageError> {
+        Ok(Box::new(MemoryRandomAccessWriter))
     }
 
     fn resume_validator(&self, destination: &Path) -> Result<Option<String>, StorageError> {

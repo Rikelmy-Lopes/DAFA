@@ -1,21 +1,43 @@
 //! Filesystem partial files with resume and atomic publication.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::application::ports::{DownloadStorage, PartialWriter, StorageError};
+use crate::application::ports::{DownloadStorage, PartialWriter, RandomAccessWriter, StorageError};
 
 const PARTIAL_SUFFIX: &str = ".part";
 const VALIDATOR_SUFFIX: &str = ".validator";
 
 /// Open append handle for one partial file.
 struct FsPartialWriter {
-    file: std::fs::File,
+    file: File,
 }
 
 impl PartialWriter for FsPartialWriter {
     fn append(&mut self, bytes: &[u8]) -> Result<(), StorageError> {
+        self.file
+            .write_all(bytes)
+            .map_err(|error| StorageError::Io(error.to_string()))
+    }
+
+    fn finish(mut self: Box<Self>) -> Result<(), StorageError> {
+        self.file
+            .flush()
+            .map_err(|error| StorageError::Io(error.to_string()))
+    }
+}
+
+/// Random-access writer for a preallocated file.
+struct FsRandomAccessWriter {
+    file: File,
+}
+
+impl RandomAccessWriter for FsRandomAccessWriter {
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
+        self.file
+            .seek(SeekFrom::Start(offset))
+            .map_err(|error| StorageError::Io(error.to_string()))?;
         self.file
             .write_all(bytes)
             .map_err(|error| StorageError::Io(error.to_string()))
@@ -87,6 +109,36 @@ impl DownloadStorage for FsStorage {
             .open(partial)
             .map_err(|error| StorageError::Io(error.to_string()))?;
         Ok(Box::new(FsPartialWriter { file }))
+    }
+
+    fn preallocate(
+        &self,
+        destination: &Path,
+        size: u64,
+    ) -> Result<Box<dyn RandomAccessWriter>, StorageError> {
+        let partial = Self::partial_path(destination)?;
+        if let Some(parent) = partial.parent() {
+            fs::create_dir_all(parent).map_err(|error| StorageError::Io(error.to_string()))?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&partial)
+            .map_err(|error| StorageError::Io(error.to_string()))?;
+        // Only grow the file. Several segment writers open the same partial file
+        // at once, so shrinking it to a smaller segment size would erase bytes a
+        // neighbouring segment just wrote.
+        let current = file
+            .metadata()
+            .map_err(|error| StorageError::Io(error.to_string()))?
+            .len();
+        if current < size {
+            file.set_len(size)
+                .map_err(|error| StorageError::Io(error.to_string()))?;
+        }
+        Ok(Box::new(FsRandomAccessWriter { file }))
     }
 
     fn resume_validator(&self, destination: &Path) -> Result<Option<String>, StorageError> {

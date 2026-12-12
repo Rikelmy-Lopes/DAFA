@@ -23,6 +23,12 @@ pub enum TransportError {
     Cancelled,
 }
 
+impl From<StorageError> for TransportError {
+    fn from(error: StorageError) -> Self {
+        TransportError::Network(error.to_string())
+    }
+}
+
 /// Launching a published file with an external program failed.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum OpenError {
@@ -151,6 +157,24 @@ pub trait PartialWriter {
     fn finish(self: Box<Self>) -> Result<(), StorageError>;
 }
 
+/// Open handle that writes to a preallocated file at specific offsets.
+pub trait RandomAccessWriter: Send {
+    /// Writes bytes at the given offset.
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), StorageError>;
+    /// Flushes buffered bytes and releases the file.
+    fn finish(self: Box<Self>) -> Result<(), StorageError>;
+}
+
+impl RandomAccessWriter for Box<dyn RandomAccessWriter> {
+    fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<(), StorageError> {
+        self.as_mut().write_at(offset, bytes)
+    }
+
+    fn finish(self: Box<Self>) -> Result<(), StorageError> {
+        (*self).finish()
+    }
+}
+
 /// Partial-file management used by transfers.
 pub trait DownloadStorage: Send + Sync {
     /// Returns the number of bytes already present in the partial file.
@@ -159,6 +183,12 @@ pub trait DownloadStorage: Send + Sync {
     fn reset(&self, destination: &Path) -> Result<(), StorageError>;
     /// Opens the partial file for appending, creating it when missing.
     fn open_writer(&self, destination: &Path) -> Result<Box<dyn PartialWriter>, StorageError>;
+    /// Preallocates a file of the given size and returns a random-access writer.
+    fn preallocate(
+        &self,
+        destination: &Path,
+        size: u64,
+    ) -> Result<Box<dyn RandomAccessWriter>, StorageError>;
     /// Returns the validator saved for the partial file, when one exists.
     fn resume_validator(&self, destination: &Path) -> Result<Option<String>, StorageError>;
     /// Saves the validator used by the next `If-Range` resume, or clears it for `None`.

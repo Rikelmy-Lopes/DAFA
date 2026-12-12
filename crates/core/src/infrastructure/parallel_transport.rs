@@ -1,0 +1,1396 @@
+//! Parallel HTTP transport with segmented downloads, fallback and resume.
+
+use std::io::Read;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use reqwest::blocking::Client;
+use reqwest::header::{
+    ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE,
+};
+use reqwest::StatusCode;
+
+use crate::application::ports::{
+    BandwidthLimiter, DownloadStorage, DownloadTransport, RandomAccessWriter, SourceMetadata,
+    TransferOutcome, TransferRequest, TransportError,
+};
+use crate::domain::download::DownloadId;
+use crate::infrastructure::segment_progress::{compute_sha256, SegmentProgress};
+
+const CHUNK_SIZE: usize = 256 * 1024;
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_RETRIES: usize = 3;
+const RETRY_DELAY: Duration = Duration::from_secs(2);
+
+/// Limits how often transfer progress is reported.
+struct ProgressThrottle {
+    interval: Duration,
+    last: Option<Instant>,
+}
+
+impl ProgressThrottle {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last: None,
+        }
+    }
+
+    fn ready(&mut self, now: Instant) -> bool {
+        let elapsed = self
+            .last
+            .map(|last| now.duration_since(last))
+            .unwrap_or(self.interval);
+        if elapsed < self.interval {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+}
+
+fn report_slice_progress(
+    throttle: &mut ProgressThrottle,
+    now: Instant,
+    offset: u64,
+    total: Option<u64>,
+    on_progress: &mut dyn FnMut(u64, Option<u64>),
+) {
+    if throttle.ready(now) {
+        on_progress(offset, total);
+    }
+}
+
+/// Detects an extension from the first chunk of a fresh response only.
+struct ExtensionSniffer {
+    extension: Option<String>,
+    fresh: bool,
+}
+
+impl ExtensionSniffer {
+    fn new(extension: Option<String>, offset: u64) -> Self {
+        Self {
+            extension,
+            fresh: offset == 0,
+        }
+    }
+
+    fn observe(&mut self, chunk: &[u8]) {
+        if !self.fresh {
+            return;
+        }
+        self.fresh = false;
+        if self.extension.is_none() {
+            self.extension =
+                crate::application::media::sniff_image_extension(chunk).map(str::to_owned);
+        }
+    }
+
+    fn into_extension(self) -> Option<String> {
+        self.extension
+    }
+}
+
+/// Message sent from a segment worker to the coordinating thread.
+enum SegmentEvent {
+    /// Bytes written for one segment so far.
+    Progress(usize, u64),
+    /// The segment finished, with its final byte count and validator.
+    Finished(usize, Result<(u64, Option<String>), TransportError>),
+}
+
+/// Result of probing a server for range support and file size.
+#[derive(Debug, Clone)]
+struct ProbeResult {
+    /// Total file size if known.
+    size: Option<u64>,
+    /// Whether the server supports range requests.
+    supports_ranges: bool,
+    /// File name from the response disposition, when present.
+    file_name: Option<String>,
+    /// Extension from Content-Type header.
+    extension: Option<String>,
+    /// Expected SHA256 hash if provided by server (Content-SHA256 or similar).
+    expected_hash: Option<String>,
+}
+
+/// HTTP adapter with parallel segmented download support.
+pub struct ParallelHttpTransport {
+    client: Client,
+    storage: Arc<dyn DownloadStorage>,
+}
+
+impl ParallelHttpTransport {
+    /// Creates the adapter with the storage used for partial files.
+    pub fn new(storage: Arc<dyn DownloadStorage>) -> Result<Self, TransportError> {
+        let client = Client::builder()
+            .build()
+            .map_err(|e| TransportError::Network(e.to_string()))?;
+        Ok(Self { client, storage })
+    }
+
+    /// Probes the server to check range support and get file metadata.
+    fn probe(&self, url: &str) -> Result<ProbeResult, TransportError> {
+        // First try a ranged GET to get accurate size and check range support
+        let ranged = self
+            .client
+            .get(url)
+            .header(RANGE, "bytes=0-0")
+            .send()
+            .map_err(|e| TransportError::Network(e.without_url().to_string()))?;
+
+        let ranged_metadata = metadata_from_headers(ranged.headers());
+        let status = ranged.status();
+
+        if status == StatusCode::PARTIAL_CONTENT {
+            // Server supports ranges
+            let size = parse_content_range_total(
+                ranged
+                    .headers()
+                    .get(CONTENT_RANGE)
+                    .and_then(|v| v.to_str().ok()),
+            );
+            return Ok(ProbeResult {
+                size,
+                supports_ranges: true,
+                file_name: ranged_metadata.file_name,
+                extension: ranged_metadata.extension,
+                expected_hash: extract_hash(ranged.headers()),
+            });
+        }
+
+        if status.is_success() {
+            // Server returned 200 OK for a range request - treat as no range support
+            let head = self
+                .client
+                .head(url)
+                .send()
+                .map_err(|e| TransportError::Network(e.without_url().to_string()))?;
+            let head_metadata = metadata_from_headers(head.headers());
+            let size = head
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse().ok());
+            return Ok(ProbeResult {
+                size,
+                supports_ranges: false,
+                file_name: head_metadata.file_name,
+                extension: head_metadata.extension,
+                expected_hash: extract_hash(head.headers()),
+            });
+        }
+
+        if matches!(
+            status,
+            StatusCode::RANGE_NOT_SATISFIABLE
+                | StatusCode::METHOD_NOT_ALLOWED
+                | StatusCode::NOT_IMPLEMENTED
+        ) {
+            // Fall back to HEAD
+            let head = self
+                .client
+                .head(url)
+                .send()
+                .map_err(|e| TransportError::Network(e.without_url().to_string()))?;
+            let head_metadata = metadata_from_headers(head.headers());
+            let size = head
+                .headers()
+                .get(CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse().ok());
+            let supports_ranges = head
+                .headers()
+                .get(ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| v.contains("bytes"))
+                .unwrap_or(false);
+            return Ok(ProbeResult {
+                size,
+                supports_ranges,
+                file_name: head_metadata.file_name,
+                extension: head_metadata.extension,
+                expected_hash: extract_hash(head.headers()),
+            });
+        }
+
+        Err(TransportError::HttpStatus(status.as_u16()))
+    }
+
+    /// Downloads using parallel segments.
+    fn download_parallel(
+        &self,
+        request: &TransferRequest,
+        probe: &ProbeResult,
+        on_progress: &mut dyn FnMut(u64, Option<u64>),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<TransferOutcome, TransportError> {
+        let total_size = probe.size.ok_or(TransportError::Network(
+            "unknown size for parallel download".to_owned(),
+        ))?;
+        let ranges = segment_ranges(total_size, request.segment_count);
+        let segment_count = ranges.len();
+
+        // Load or create segment progress, discarding stale bookkeeping when the
+        // file size or part count changed between runs.
+        let mut progress = SegmentProgress::load(&request.destination)?
+            .filter(|stored| {
+                stored.total_size == total_size && stored.segments.len() == segment_count
+            })
+            .unwrap_or_else(|| SegmentProgress::new(total_size, segment_count));
+
+        // Set expected hash if available
+        if let Some(hash) = &probe.expected_hash {
+            progress.set_expected_hash(hash.clone());
+        }
+
+        // Allocate the destination file at its full size once; each segment then
+        // opens its own handle and writes its bytes at its own offset, so no
+        // segment file and no merge step exist.
+        self.storage
+            .preallocate(&request.destination, total_size)?
+            .finish()?;
+
+        // Use AtomicBool for thread-safe cancellation. The closure itself is not
+        // `Send`, so the main thread observes it and publishes the flag.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        use std::sync::Arc;
+        use std::thread;
+
+        let cancelled_flag = Arc::new(AtomicBool::new(false));
+        let request = Arc::new(request.clone());
+        let client = self.client.clone();
+        let (tx, rx) = mpsc::channel();
+
+        for (segment_index, (segment_start, segment_end)) in ranges.into_iter().enumerate() {
+            let request = request.clone();
+            let client = client.clone();
+            let cancelled_flag = cancelled_flag.clone();
+            let events = tx.clone();
+            let storage = self.storage.clone();
+            let destination = request.destination.clone();
+            let initial_downloaded = progress.segment_downloaded(segment_index);
+            let validator = progress.get_validator(segment_index).cloned();
+
+            thread::spawn(move || {
+                let result = Self::download_segment_static(
+                    &client,
+                    &request,
+                    &storage,
+                    &destination,
+                    segment_index,
+                    segment_start,
+                    segment_end,
+                    initial_downloaded,
+                    validator,
+                    cancelled_flag,
+                    &events,
+                );
+                let _ = events.send(SegmentEvent::Finished(segment_index, result));
+            });
+        }
+
+        drop(tx); // Close sender so rx knows when all done
+
+        let mut live_downloaded = progress.total_downloaded();
+        let mut failure: Option<TransportError> = None;
+        let mut last_save = std::time::Instant::now();
+        loop {
+            // Observe user cancellation here and publish it for the segment threads.
+            if cancelled() {
+                cancelled_flag.store(true, Ordering::SeqCst);
+            }
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(SegmentEvent::Progress(segment_index, downloaded)) => {
+                    progress.update_segment(segment_index, downloaded);
+                    live_downloaded = progress.total_downloaded();
+                    on_progress(live_downloaded, Some(total_size));
+                }
+                Ok(SegmentEvent::Finished(segment_index, result)) => match result {
+                    Ok((downloaded, validator)) => {
+                        progress.update_segment(segment_index, downloaded);
+                        if let Some(validator) = validator {
+                            progress.set_validator(segment_index, validator);
+                        }
+                        live_downloaded = progress.total_downloaded();
+                        on_progress(live_downloaded, Some(total_size));
+                    }
+                    Err(e) => {
+                        cancelled_flag.store(true, Ordering::SeqCst);
+                        failure = Some(e);
+                        break;
+                    }
+                },
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // Persist recent per-segment progress so a crash resumes
+                    // each part where it stopped.
+                    if last_save.elapsed() >= PROGRESS_INTERVAL {
+                        progress.save(&request.destination).ok();
+                        last_save = std::time::Instant::now();
+                    }
+                    on_progress(live_downloaded, Some(total_size));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        // Drain any remaining senders so nobody blocks on a full channel.
+        while rx.try_recv().is_ok() {}
+
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        if cancelled() {
+            return Err(TransportError::Cancelled);
+        }
+
+        // Final progress save
+        progress.save(&request.destination).ok();
+
+        // Verify integrity
+        if let Some(expected_hash) = &progress.expected_hash {
+            let actual_hash = compute_sha256(&request.destination)?;
+            if actual_hash != *expected_hash {
+                return Err(TransportError::Network(
+                    "integrity check failed: hash mismatch".to_owned(),
+                ));
+            }
+        }
+        on_progress(total_size, Some(total_size));
+        // The parts are already in place in one file; publish it now so the
+        // application sees a finished file at the destination.
+        SegmentProgress::remove(&request.destination).ok();
+        self.publish_completed_file(
+            &request,
+            total_size,
+            Some(total_size),
+            probe.extension.clone(),
+        )
+    }
+
+    /// Downloads one segment into its own slice of the preallocated file.
+    #[allow(clippy::too_many_arguments)]
+    fn download_segment_static(
+        client: &Client,
+        request: &TransferRequest,
+        storage: &Arc<dyn DownloadStorage>,
+        destination: &Path,
+        segment_index: usize,
+        segment_start: u64,
+        segment_end: u64,
+        initial_downloaded: u64,
+        initial_validator: Option<String>,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+        events: &std::sync::mpsc::Sender<SegmentEvent>,
+    ) -> Result<(u64, Option<String>), TransportError> {
+        let segment_size = segment_end - segment_start + 1;
+        let mut downloaded = initial_downloaded;
+        let mut validator = initial_validator;
+
+        if downloaded >= segment_size {
+            return Ok((downloaded, validator));
+        }
+
+        // Each segment owns its own handle, so segments write at the same time.
+        let mut writer = storage
+            .preallocate(destination, segment_end + 1)
+            .map_err(|e| TransportError::Network(e.to_string()))?;
+
+        let mut retries = 0;
+        loop {
+            if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = writer.finish();
+                return Err(TransportError::Cancelled);
+            }
+
+            let range_start = segment_start + downloaded;
+            let range_header = format!("bytes={}-{}", range_start, segment_end);
+
+            let mut builder = client.get(&request.url).header(RANGE, &range_header);
+            if let Some(current) = &validator {
+                builder = builder.header(IF_RANGE, current.as_str());
+            }
+
+            let mut response = builder
+                .send()
+                .map_err(|e| TransportError::Network(e.without_url().to_string()))?;
+            let status = response.status();
+
+            if status == StatusCode::RANGE_NOT_SATISFIABLE {
+                if downloaded >= segment_size {
+                    let _ = writer.finish();
+                    return Ok((downloaded, validator));
+                }
+                let _ = writer.finish();
+                return Err(TransportError::Network("range not satisfiable".to_owned()));
+            }
+
+            if !status.is_success() {
+                if retries < MAX_RETRIES {
+                    retries += 1;
+                    std::thread::sleep(RETRY_DELAY);
+                    continue;
+                }
+                let _ = writer.finish();
+                return Err(TransportError::HttpStatus(status.as_u16()));
+            }
+
+            if let Some(current) = validator_from_headers(response.headers()) {
+                validator = Some(current);
+            }
+
+            let mut buffer = vec![0u8; CHUNK_SIZE];
+            request.bandwidth.begin(&request.download_id);
+            let _bandwidth =
+                BandwidthGuard::new(request.bandwidth.clone(), request.download_id.clone());
+
+            // Absolute file position of the next byte of this response. The
+            // response may arrive in several reads, so the position must carry
+            // across reads, not restart at zero for every chunk.
+            let mut position = range_start;
+            loop {
+                if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                    let _ = writer.finish();
+                    return Err(TransportError::Cancelled);
+                }
+
+                let read = response
+                    .read(&mut buffer)
+                    .map_err(|e| TransportError::Network(e.to_string()))?;
+
+                if read == 0 {
+                    break;
+                }
+
+                let mut consumed = 0;
+                while consumed < read {
+                    let slice = transfer_slice(
+                        request.bandwidth.share(&request.download_id),
+                        read - consumed,
+                    );
+                    if !request
+                        .bandwidth
+                        .acquire(&request.download_id, slice as u64, &|| {
+                            cancelled.load(std::sync::atomic::Ordering::SeqCst)
+                        })
+                    {
+                        let _ = writer.finish();
+                        return Err(TransportError::Cancelled);
+                    }
+
+                    writer
+                        .write_at(
+                            position + consumed as u64,
+                            &buffer[consumed..consumed + slice],
+                        )
+                        .map_err(|e| TransportError::Network(e.to_string()))?;
+
+                    consumed += slice;
+                }
+                position += read as u64;
+                downloaded += read as u64;
+
+                // Publish the in-place byte count so the caller persists the
+                // part it has written so far.
+                let _ = events.send(SegmentEvent::Progress(segment_index, downloaded));
+            }
+
+            if downloaded >= segment_size {
+                break;
+            }
+
+            if retries < MAX_RETRIES {
+                retries += 1;
+                std::thread::sleep(RETRY_DELAY);
+                continue;
+            }
+
+            let _ = writer.finish();
+            return Err(TransportError::Network("incomplete segment".to_owned()));
+        }
+
+        writer
+            .finish()
+            .map_err(|e| TransportError::Network(e.to_string()))?;
+        let _ = segment_index;
+        Ok((downloaded, validator))
+    }
+
+    /// Fallback single-stream download (similar to HttpTransport).
+    fn download_single(
+        &self,
+        request: &TransferRequest,
+        _probe: &ProbeResult,
+        on_progress: &mut dyn FnMut(u64, Option<u64>),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<TransferOutcome, TransportError> {
+        // Single-stream mode never resumes from segment progress; clear it so a
+        // later parallel attempt does not trust stale offsets.
+        SegmentProgress::remove(&request.destination).ok();
+        let resume = self.resolve_resume(&request.destination)?;
+        let response = self
+            .build_resume_request(request, &resume)
+            .send()
+            .map_err(|e| TransportError::Network(e.without_url().to_string()))?;
+
+        let validated = match self.validate_response(request, response, &resume)? {
+            Validated::Complete(outcome) => return Ok(outcome),
+            Validated::Stream(validated) => validated,
+        };
+
+        self.persist_response_validator(&request.destination, validated.validator.as_deref())?;
+        self.stream_body(request, validated, on_progress, cancelled)
+    }
+
+    /// Resolves the resume state from the partial file.
+    fn resolve_resume(&self, destination: &Path) -> Result<Resume, TransportError> {
+        let existing = self
+            .storage
+            .existing_len(destination)
+            .map_err(|e| TransportError::Network(e.to_string()))?;
+        let validator = if existing > 0 {
+            self.storage
+                .resume_validator(destination)
+                .map_err(|e| TransportError::Network(e.to_string()))?
+        } else {
+            None
+        };
+        Ok(Resume {
+            existing,
+            validator,
+        })
+    }
+
+    /// Builds the request with range and validator for resume.
+    fn build_resume_request(
+        &self,
+        request: &TransferRequest,
+        resume: &Resume,
+    ) -> reqwest::blocking::RequestBuilder {
+        let mut builder = self.client.get(&request.url);
+        if resume.existing > 0 {
+            builder = builder.header(RANGE, format!("bytes={}-", resume.existing));
+            if let Some(validator) = &resume.validator {
+                builder = builder.header(IF_RANGE, validator);
+            }
+        }
+        builder
+    }
+
+    /// Validates the response against the resume state.
+    fn validate_response(
+        &self,
+        request: &TransferRequest,
+        response: reqwest::blocking::Response,
+        resume: &Resume,
+    ) -> Result<Validated, TransportError> {
+        let status = response.status();
+        if status == StatusCode::RANGE_NOT_SATISFIABLE && resume.existing > 0 {
+            let current_validator = validator_from_headers(response.headers());
+            if validators_conflict(resume.validator.as_deref(), current_validator.as_deref()) {
+                self.storage
+                    .reset(&request.destination)
+                    .map_err(|e| TransportError::Network(e.to_string()))?;
+                return Err(TransportError::Network(
+                    "remote file changed since the partial download started".to_owned(),
+                ));
+            }
+            if resume_is_complete(response.headers(), resume.existing) {
+                let outcome = self.publish_completed_file(
+                    request,
+                    resume.existing,
+                    Some(resume.existing),
+                    None,
+                )?;
+                return Ok(Validated::Complete(outcome));
+            }
+            self.storage
+                .reset(&request.destination)
+                .map_err(|e| TransportError::Network(e.to_string()))?;
+            return Err(TransportError::Network(
+                "resume offset exceeds the remote file".to_owned(),
+            ));
+        }
+        if !status.is_success() {
+            return Err(TransportError::HttpStatus(status.as_u16()));
+        }
+
+        let offset = self.resolve_resume_offset(request, status, response.headers(), resume)?;
+        let total = response_total(response.headers(), offset);
+        let response_validator = validator_from_headers(response.headers());
+        if resume.existing > 0
+            && status == StatusCode::PARTIAL_CONTENT
+            && validators_conflict(resume.validator.as_deref(), response_validator.as_deref())
+        {
+            self.storage
+                .reset(&request.destination)
+                .map_err(|e| TransportError::Network(e.to_string()))?;
+            return Err(TransportError::Network(
+                "remote file changed since the partial download started".to_owned(),
+            ));
+        }
+        let header_extension = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(crate::application::media::content_type_extension)
+            .map(str::to_owned);
+
+        Ok(Validated::Stream(ValidatedResponse {
+            response,
+            status,
+            offset,
+            total,
+            validator: response_validator,
+            header_extension,
+        }))
+    }
+
+    /// Resolves the offset the body starts at.
+    fn resolve_resume_offset(
+        &self,
+        request: &TransferRequest,
+        status: StatusCode,
+        headers: &reqwest::header::HeaderMap,
+        resume: &Resume,
+    ) -> Result<u64, TransportError> {
+        if resume.existing > 0 && status == StatusCode::PARTIAL_CONTENT {
+            let start = headers
+                .get(CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_content_range_start);
+            if start != Some(resume.existing) {
+                self.storage
+                    .reset(&request.destination)
+                    .map_err(|e| TransportError::Network(e.to_string()))?;
+                return Err(TransportError::Network(
+                    "resume response does not start at the requested offset".to_owned(),
+                ));
+            }
+            Ok(resume.existing)
+        } else {
+            self.storage
+                .reset(&request.destination)
+                .map_err(|e| TransportError::Network(e.to_string()))?;
+            Ok(0)
+        }
+    }
+
+    /// Persists the response validator for the next resume.
+    fn persist_response_validator(
+        &self,
+        destination: &Path,
+        validator: Option<&str>,
+    ) -> Result<(), TransportError> {
+        self.storage
+            .save_resume_validator(destination, validator)
+            .map_err(|e| TransportError::Network(e.to_string()))
+    }
+
+    /// Streams the body into the partial file.
+    fn stream_body(
+        &self,
+        request: &TransferRequest,
+        validated: ValidatedResponse,
+        on_progress: &mut dyn FnMut(u64, Option<u64>),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<TransferOutcome, TransportError> {
+        let ValidatedResponse {
+            mut response,
+            status,
+            offset: start,
+            total,
+            header_extension,
+            ..
+        } = validated;
+        let mut offset = start;
+        let mut sniffer = ExtensionSniffer::new(header_extension, offset);
+        let mut buffer = vec![0u8; CHUNK_SIZE];
+        let mut writer = self
+            .storage
+            .open_writer(&request.destination)
+            .map_err(|e| TransportError::Network(e.to_string()))?;
+        let mut throttle = ProgressThrottle::new(PROGRESS_INTERVAL);
+        request.bandwidth.begin(&request.download_id);
+        let _bandwidth =
+            BandwidthGuard::new(request.bandwidth.clone(), request.download_id.clone());
+
+        loop {
+            if cancelled() {
+                return Err(TransportError::Cancelled);
+            }
+            let read = response
+                .read(&mut buffer)
+                .map_err(|e| TransportError::Network(e.to_string()))?;
+            if read == 0 {
+                break;
+            }
+            sniffer.observe(&buffer[..read]);
+            let mut written = 0;
+            while written < read {
+                let slice = transfer_slice(
+                    request.bandwidth.share(&request.download_id),
+                    read - written,
+                );
+                if !request
+                    .bandwidth
+                    .acquire(&request.download_id, slice as u64, cancelled)
+                {
+                    return Err(TransportError::Cancelled);
+                }
+                writer
+                    .append(&buffer[written..written + slice])
+                    .map_err(|e| TransportError::Network(e.to_string()))?;
+                written += slice;
+                offset += slice as u64;
+                report_slice_progress(&mut throttle, Instant::now(), offset, total, on_progress);
+            }
+        }
+        writer
+            .finish()
+            .map_err(|e| TransportError::Network(e.to_string()))?;
+        on_progress(offset, total);
+        if let Some(expected) = total {
+            if offset != expected {
+                return Err(TransportError::Network(format!(
+                    "incomplete response body: received {offset} of {expected} bytes"
+                )));
+            }
+        }
+        if status.is_success() {
+            self.publish_completed_file(request, offset, total, sniffer.into_extension())
+        } else {
+            Err(TransportError::HttpStatus(status.as_u16()))
+        }
+    }
+
+    /// Publishes the completed file.
+    fn publish_completed_file(
+        &self,
+        request: &TransferRequest,
+        downloaded: u64,
+        total: Option<u64>,
+        extension: Option<String>,
+    ) -> Result<TransferOutcome, TransportError> {
+        let destination = self
+            .storage
+            .finalize(&request.destination)
+            .map_err(|e| TransportError::Network(e.to_string()))?;
+        Ok(TransferOutcome {
+            downloaded,
+            total,
+            extension,
+            destination,
+        })
+    }
+}
+
+/// Bytes on disk for a partial file and the validator describing them.
+struct Resume {
+    existing: u64,
+    validator: Option<String>,
+}
+
+/// A response accepted for streaming.
+struct ValidatedResponse {
+    response: reqwest::blocking::Response,
+    status: StatusCode,
+    offset: u64,
+    total: Option<u64>,
+    validator: Option<String>,
+    header_extension: Option<String>,
+}
+
+/// Outcome of validating a response before its body is streamed.
+enum Validated {
+    Stream(ValidatedResponse),
+    Complete(TransferOutcome),
+}
+
+/// Ends bandwidth sharing when the transfer finishes.
+struct BandwidthGuard {
+    limiter: Arc<dyn BandwidthLimiter>,
+    download: DownloadId,
+}
+
+impl BandwidthGuard {
+    fn new(limiter: Arc<dyn BandwidthLimiter>, download: DownloadId) -> Self {
+        Self { limiter, download }
+    }
+}
+
+impl Drop for BandwidthGuard {
+    fn drop(&mut self) {
+        self.limiter.end(&self.download);
+    }
+}
+
+/// Splits `total_size` bytes into at most `segment_count` inclusive ranges.
+///
+/// Every byte of the file belongs to exactly one range, so the parts can be
+/// written straight into one preallocated file with no merge step.
+fn segment_ranges(total_size: u64, segment_count: usize) -> Vec<(u64, u64)> {
+    if total_size == 0 || segment_count == 0 {
+        return vec![(0, 0)];
+    }
+    let segment_count = (segment_count as u64).min(total_size);
+    let segment_size = total_size.div_ceil(segment_count);
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    for index in 0..segment_count {
+        let end = ((index + 1) * segment_size).min(total_size) - 1;
+        ranges.push((start, end));
+        start = end + 1;
+    }
+    ranges
+}
+
+/// Returns true when a source is safe to split into parallel parts.
+fn should_use_parallel(size: Option<u64>, supports_ranges: bool, segment_count: usize) -> bool {
+    supports_ranges && segment_count > 1 && size.is_some_and(|size| size > 1024 * 1024)
+}
+
+fn transfer_slice(share: u64, remaining: usize) -> usize {
+    const MAX_SLICE: usize = 16 * 1024;
+    if share == 0 {
+        return remaining.min(MAX_SLICE);
+    }
+    remaining.min(MAX_SLICE).min(share as usize).max(1)
+}
+
+fn resume_is_complete(headers: &reqwest::header::HeaderMap, existing: u64) -> bool {
+    existing > 0
+        && headers
+            .get(CONTENT_RANGE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|v| parse_content_range_total(Some(v)))
+            == Some(existing)
+}
+
+fn validators_conflict(previous: Option<&str>, current: Option<&str>) -> bool {
+    matches!((previous, current), (Some(previous), Some(current)) if previous != current)
+}
+
+fn validator_from_headers(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    if let Some(etag) = headers.get(ETAG).and_then(|value| value.to_str().ok()) {
+        if !etag.trim_start().starts_with("W/") && !etag.trim().is_empty() {
+            return Some(etag.to_owned());
+        }
+    }
+    headers
+        .get(LAST_MODIFIED)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn parse_content_range_start(value: &str) -> Option<u64> {
+    let (_, range) = value.split_once(' ')?;
+    let (start, _) = range.split_once('-')?;
+    start.parse().ok()
+}
+
+fn parse_content_range_total(value: Option<&str>) -> Option<u64> {
+    value.and_then(|v| {
+        let (_, total) = v.rsplit_once('/')?;
+        total.trim().parse().ok()
+    })
+}
+
+fn response_total(headers: &reqwest::header::HeaderMap, offset: u64) -> Option<u64> {
+    if let Some(value) = headers
+        .get(CONTENT_RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|v| parse_content_range_total(Some(v)))
+    {
+        return Some(value);
+    }
+    let length = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())?;
+    let ranges = headers
+        .get(ACCEPT_RANGES)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.contains("bytes"))
+        .unwrap_or(false);
+    Some(if ranges { length + offset } else { length })
+}
+
+fn metadata_from_headers(headers: &reqwest::header::HeaderMap) -> SourceMetadata {
+    SourceMetadata {
+        size_bytes: None,
+        file_name: headers
+            .get(reqwest::header::CONTENT_DISPOSITION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(content_disposition_file_name),
+        extension: headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(crate::application::media::content_type_extension)
+            .map(str::to_owned),
+    }
+}
+
+fn content_disposition_file_name(value: &str) -> Option<String> {
+    let mut plain = None;
+    let mut encoded = None;
+    for parameter in value.split(';').skip(1) {
+        let Some((name, raw)) = parameter.split_once('=') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let raw = raw.trim();
+        match name.as_str() {
+            "filename*" => {
+                let encoded_value = raw
+                    .split_once("''")
+                    .map(|(_, encoded)| encoded)
+                    .unwrap_or(raw);
+                let decoded =
+                    percent_encoding::percent_decode_str(encoded_value).decode_utf8_lossy();
+                encoded = Some(decoded.trim_matches('"').to_owned());
+            }
+            "filename" => {
+                plain = Some(raw.trim_matches('"').to_owned());
+            }
+            _ => {}
+        }
+    }
+    encoded
+        .or(plain)
+        .filter(|name| !name.trim().is_empty())
+        .map(|name| name.trim().to_owned())
+}
+
+fn extract_hash(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    // Try to extract hash from Content-SHA256 or similar headers
+    headers
+        .get("content-sha256")
+        .or_else(|| headers.get("x-content-sha256"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+}
+
+impl DownloadTransport for ParallelHttpTransport {
+    fn probe_metadata(&self, url: &str) -> Result<SourceMetadata, TransportError> {
+        let probe = self.probe(url)?;
+        Ok(SourceMetadata {
+            size_bytes: probe.size,
+            file_name: probe.file_name,
+            extension: probe.extension,
+        })
+    }
+
+    fn download(
+        &self,
+        request: &TransferRequest,
+        on_progress: &mut dyn FnMut(u64, Option<u64>),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<TransferOutcome, TransportError> {
+        if cancelled() {
+            return Err(TransportError::Cancelled);
+        }
+        let probe = self.probe(&request.url)?;
+
+        // Parallel mode needs range support, a reported size, more than one part
+        // and a file large enough to be worth splitting.
+        if !should_use_parallel(probe.size, probe.supports_ranges, request.segment_count) {
+            return self.download_single(request, &probe, on_progress, cancelled);
+        }
+
+        match self.download_parallel(request, &probe, on_progress, cancelled) {
+            Ok(outcome) => Ok(outcome),
+            Err(TransportError::Cancelled) => Err(TransportError::Cancelled),
+            Err(error) => {
+                // A server may limit or block multiple connections. Discard the
+                // partial parallel state and retry as a single stream.
+                let _ = self.storage.reset(&request.destination);
+                let _ = SegmentProgress::remove(&request.destination);
+                match self.download_single(request, &probe, on_progress, cancelled) {
+                    Ok(outcome) => Ok(outcome),
+                    Err(_) => Err(error),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FsStorage;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct UnlimitedBandwidth;
+
+    impl BandwidthLimiter for UnlimitedBandwidth {
+        fn begin(&self, _: &DownloadId) {}
+        fn end(&self, _: &DownloadId) {}
+        fn share(&self, _: &DownloadId) -> u64 {
+            0
+        }
+        fn acquire(&self, _: &DownloadId, _: u64, _: &dyn Fn() -> bool) -> bool {
+            true
+        }
+        fn set_limit(&self, _: u64) {}
+    }
+
+    fn test_request(url: &str, destination: &std::path::Path, segments: usize) -> TransferRequest {
+        TransferRequest {
+            url: url.to_owned(),
+            destination: destination.to_owned(),
+            segment_count: segments,
+            download_id: DownloadId::from_generated("parallel-test"),
+            bandwidth: Arc::new(UnlimitedBandwidth),
+        }
+    }
+
+    #[test]
+    fn segment_ranges_cover_the_file_without_gaps_or_overlap() {
+        let ranges = segment_ranges(1000, 4);
+
+        assert_eq!(ranges, vec![(0, 249), (250, 499), (500, 749), (750, 999)]);
+        // Every byte exactly once.
+        let mut covered = 0_u64;
+        for (start, end) in &ranges {
+            assert_eq!(*start, covered);
+            covered = end + 1;
+        }
+        assert_eq!(covered, 1000);
+    }
+
+    #[test]
+    fn segment_ranges_clamp_more_parts_than_bytes() {
+        let ranges = segment_ranges(3, 10);
+
+        assert_eq!(ranges, vec![(0, 0), (1, 1), (2, 2)]);
+    }
+
+    #[test]
+    fn segment_ranges_handle_an_empty_file() {
+        assert_eq!(segment_ranges(0, 4), vec![(0, 0)]);
+    }
+
+    #[test]
+    fn parallel_mode_requires_ranges_a_size_and_multiple_parts() {
+        assert!(should_use_parallel(Some(2 * 1024 * 1024), true, 4));
+        assert!(!should_use_parallel(Some(2 * 1024 * 1024), false, 4));
+        assert!(!should_use_parallel(None, true, 4));
+        assert!(!should_use_parallel(Some(2 * 1024 * 1024), true, 1));
+        assert!(!should_use_parallel(Some(1024), true, 4));
+    }
+
+    #[test]
+    fn downloads_a_large_file_in_parallel_parts() {
+        let body: Vec<u8> = (0..(2 * 1024 * 1024u32))
+            .map(|i| (i.wrapping_mul(2654435761) >> 16) as u8)
+            .collect();
+        let server = RangeServer::start(body.clone(), true, true);
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("parallel.bin");
+        let transport = ParallelHttpTransport::new(Arc::new(FsStorage)).expect("transport");
+        let request = test_request(&server.url, &destination, 4);
+        let mut progress = Vec::new();
+
+        let outcome = transport
+            .download(
+                &request,
+                &mut |offset, total| progress.push((offset, total)),
+                &|| false,
+            )
+            .expect("download");
+
+        assert_eq!(outcome.downloaded, body.len() as u64);
+        assert_eq!(outcome.total, Some(body.len() as u64));
+        let written = std::fs::read(&destination).expect("read");
+        assert_eq!(written, body);
+        assert!(progress
+            .iter()
+            .any(|(offset, _)| *offset == body.len() as u64));
+    }
+
+    #[test]
+    fn parallel_resume_skips_a_completed_segment() {
+        let body: Vec<u8> = (0..(2 * 1024 * 1024u32))
+            .map(|i| (i.wrapping_mul(2654435761) >> 16) as u8)
+            .collect();
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let server = RangeServer::start_with_hits(body.clone(), true, true, Arc::clone(&hits));
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("parallel.bin");
+        let first_segment = (body.len() / 4) as u64;
+
+        // Pretend a previous run finished the first segment and was lost.
+        {
+            let mut writer = FsStorage
+                .preallocate(&destination, body.len() as u64)
+                .expect("preallocate");
+            writer
+                .write_at(0, &body[..first_segment as usize])
+                .expect("write");
+            writer.finish().expect("finish");
+        }
+        let mut progress = SegmentProgress::new(body.len() as u64, 4);
+        progress.update_segment(0, first_segment);
+        progress.set_validator(0, "\"v1\"".to_string());
+        progress.save(&destination).expect("save");
+
+        let transport = ParallelHttpTransport::new(Arc::new(FsStorage)).expect("transport");
+        let request = test_request(&server.url, &destination, 4);
+
+        let outcome = transport
+            .download(&request, &mut |_, _| {}, &|| false)
+            .expect("download");
+
+        assert_eq!(outcome.downloaded, body.len() as u64);
+        assert_eq!(std::fs::read(&destination).expect("read"), body);
+
+        // The probe sends a 0-0 range, so ignore it. No large download should
+        // start at offset 0 once segment 0 is already complete.
+        let large_ranges: Vec<(u64, u64)> = server
+            .hits()
+            .into_iter()
+            .filter(|(start, end)| end - start > 1)
+            .collect();
+        assert!(
+            large_ranges.iter().all(|(start, _)| *start != 0),
+            "segment 0 was requested again: {large_ranges:?}"
+        );
+    }
+
+    #[test]
+    fn falls_back_to_one_stream_when_the_server_ignores_ranges() {
+        let body: Vec<u8> = (0..(2 * 1024 * 1024)).map(|i| (i % 97) as u8).collect();
+        let server = RangeServer::start(body.clone(), false, true);
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("single.bin");
+        let transport = ParallelHttpTransport::new(Arc::new(FsStorage)).expect("transport");
+        let request = test_request(&server.url, &destination, 4);
+
+        let outcome = transport
+            .download(&request, &mut |_, _| {}, &|| false)
+            .expect("download");
+
+        assert_eq!(outcome.downloaded, body.len() as u64);
+        assert_eq!(std::fs::read(&destination).expect("read"), body);
+    }
+
+    #[test]
+    fn parallel_progress_is_saved_for_a_crash_resume() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("resume.bin");
+        let mut progress = SegmentProgress::new(1000, 4);
+        progress.update_segment(0, 250);
+        progress.update_segment(1, 100);
+        progress.save(&destination).expect("save");
+
+        let loaded = SegmentProgress::load(&destination)
+            .expect("load")
+            .expect("present");
+
+        assert_eq!(loaded.segment_downloaded(0), 250);
+        assert_eq!(loaded.segment_downloaded(1), 100);
+        assert_eq!(loaded.segment_downloaded(2), 0);
+    }
+
+    /// Serves a body over HTTP/1.1, optionally honouring byte ranges.
+    struct RangeServer {
+        url: String,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+        hits: Arc<Mutex<Vec<(u64, u64)>>>,
+    }
+
+    impl RangeServer {
+        fn start(body: Vec<u8>, honor_ranges: bool, close_after: bool) -> Self {
+            Self::start_with_hits(
+                body,
+                honor_ranges,
+                close_after,
+                Arc::new(Mutex::new(Vec::new())),
+            )
+        }
+
+        fn start_with_hits(
+            body: Vec<u8>,
+            honor_ranges: bool,
+            close_after: bool,
+            hits: Arc<Mutex<Vec<(u64, u64)>>>,
+        ) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+            let url = format!("http://{}/file.bin", listener.local_addr().expect("addr"));
+            listener.set_nonblocking(true).expect("nonblocking");
+            let stop = Arc::new(AtomicBool::new(false));
+            let flag = Arc::clone(&stop);
+            let body = Arc::new(body);
+            let hits_for_thread = Arc::clone(&hits);
+            let handle = std::thread::spawn(move || {
+                while !flag.load(Ordering::SeqCst) {
+                    let (mut stream, _) = match listener.accept() {
+                        Ok(connection) => connection,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(1));
+                            continue;
+                        }
+                        Err(_) => return,
+                    };
+                    stream.set_nonblocking(false).expect("blocking");
+                    let body = Arc::clone(&body);
+                    let hits = Arc::clone(&hits_for_thread);
+                    let _ = handle_connection(&mut stream, &body, honor_ranges, close_after, &hits);
+                }
+            });
+            Self {
+                url,
+                stop,
+                handle: Some(handle),
+                hits,
+            }
+        }
+
+        fn hits(&self) -> Vec<(u64, u64)> {
+            self.hits.lock().expect("hits").clone()
+        }
+    }
+
+    impl Drop for RangeServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn handle_connection(
+        stream: &mut std::net::TcpStream,
+        body: &[u8],
+        honor_ranges: bool,
+        close_after: bool,
+        hits: &Mutex<Vec<(u64, u64)>>,
+    ) -> std::io::Result<()> {
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line)?;
+        let method = request_line.split_whitespace().next().unwrap_or("GET");
+        let mut range: Option<(u64, Option<u64>)> = None;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+                break;
+            }
+            let lowered = line.to_ascii_lowercase();
+            if let Some(value) = lowered.strip_prefix("range:") {
+                if let Some(spec) = value.trim().strip_prefix("bytes=") {
+                    if let Some((start, end)) = spec.split_once('-') {
+                        let start = start.trim().parse().unwrap_or(0);
+                        let end = if end.trim().is_empty() {
+                            None
+                        } else {
+                            end.trim().parse().ok()
+                        };
+                        range = Some((start, end));
+                    }
+                }
+            }
+        }
+
+        let total = body.len() as u64;
+        let write_body = method != "HEAD";
+
+        if honor_ranges {
+            if let Some((start, requested_end)) = range {
+                if let Ok(mut records) = hits.lock() {
+                    records.push((start, requested_end.unwrap_or(total - 1)));
+                }
+                if start >= total {
+                    write!(
+                        stream,
+                        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )?;
+                    return stream.flush();
+                }
+                let end = requested_end.unwrap_or(total - 1).min(total - 1);
+                let slice = &body[start as usize..=end as usize];
+                let header = format!(
+                    "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    slice.len()
+                );
+                stream.write_all(header.as_bytes())?;
+                if write_body {
+                    stream.write_all(slice)?;
+                }
+                return stream.flush();
+            }
+        }
+
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Type: application/octet-stream\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(header.as_bytes())?;
+        if write_body {
+            stream.write_all(body)?;
+        }
+        let _ = close_after;
+        stream.flush()
+    }
+
+    #[test]
+    fn preallocated_file_is_written_at_absolute_offsets() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("offset.bin");
+        let storage = FsStorage;
+        {
+            let mut writer = storage.preallocate(&destination, 8).expect("preallocate");
+            writer.write_at(4, b"bbbb").expect("write second half");
+            writer.write_at(0, b"aaaa").expect("write first half");
+            writer.finish().expect("finish");
+        }
+        let partial = FsStorage::partial_path(&destination).expect("partial");
+        let contents = std::fs::read(partial).expect("read");
+        assert_eq!(contents, b"aaaabbbb");
+    }
+
+    #[test]
+    fn probe_metadata_reports_size_and_range_support() {
+        let body = vec![7_u8; 2 * 1024 * 1024];
+        let server = RangeServer::start(body, true, true);
+        let transport = ParallelHttpTransport::new(Arc::new(FsStorage)).expect("transport");
+
+        let metadata = transport.probe_metadata(&server.url).expect("probe");
+
+        assert_eq!(metadata.size_bytes, Some(2 * 1024 * 1024));
+    }
+
+    #[test]
+    fn probe_result_extraction_reads_a_range_total() {
+        let headers = headers(&[("content-range", "bytes 0-0/2048")]);
+
+        assert_eq!(
+            parse_content_range_total(headers.get(CONTENT_RANGE).and_then(|v| v.to_str().ok())),
+            Some(2048)
+        );
+    }
+
+    fn headers(entries: &[(&str, &str)]) -> reqwest::header::HeaderMap {
+        let mut map = reqwest::header::HeaderMap::new();
+        for (name, value) in entries {
+            map.insert(
+                reqwest::header::HeaderName::from_bytes(name.as_bytes()).expect("name"),
+                reqwest::header::HeaderValue::from_str(value).expect("value"),
+            );
+        }
+        map
+    }
+
+    #[allow(dead_code)]
+    fn destination_in(directory: &tempfile::TempDir) -> PathBuf {
+        directory.path().join("file.bin")
+    }
+}
