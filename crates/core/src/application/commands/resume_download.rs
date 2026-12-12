@@ -32,8 +32,8 @@ mod tests {
     use crate::application::commands::pause_download::PauseDownload;
     use crate::application::commands::start_download::StartDownload;
     use crate::application::commands::test_support::{
-        fixture, fixture_with, fixture_with_timeout, wait_for_completion, wait_for_state,
-        wait_until, Fixture, Gate, GateTransport, GatedTransport, PanicOnceTransport,
+        fixture, fixture_with, fixture_with_timeout, wait_for_completion, wait_for_state, Fixture,
+        Gate, GateTransport, GatedTransport, PanicOnceTransport,
     };
     use crate::application::config::Config;
     use crate::application::events::DomainEvent;
@@ -246,22 +246,24 @@ mod tests {
         let result = ResumeDownload::new(id.clone()).execute(&test.context());
 
         assert!(result.is_ok(), "a fire-and-forget resume reports no error");
-        wait_until(
-            || {
-                test.logger
-                    .warnings()
-                    .iter()
-                    .any(|warning| warning.contains("skipped a queued start"))
-            },
-            "the timed-out resume to be reported in the log",
-        );
-        assert_eq!(
-            test.service.list_downloads().expect("list")[0].state(),
-            DownloadState::Queued,
-            "the download waits in the queue instead of running twice"
+        // Let the timed-out claim run before releasing the old transfer. The
+        // download must stay queued and start once the slot is free.
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            !test
+                .logger
+                .warnings()
+                .iter()
+                .any(|warning| warning.contains("skipped a queued start")),
+            "a start that cannot reserve its slot must stay queued instead of being skipped"
         );
         gate.release();
         start_worker.join().expect("join start").expect("start");
+        wait_for_completion(&test, 1);
+        assert_eq!(
+            test.service.list_downloads().expect("list")[0].state(),
+            DownloadState::Completed
+        );
     }
 
     #[test]

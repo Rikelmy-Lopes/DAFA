@@ -70,6 +70,8 @@ pub(super) struct Inner {
     pub(super) config: RwLock<Config>,
     pub(super) bandwidth: Arc<dyn BandwidthLimiter>,
     pub(super) state: Mutex<ServiceState>,
+    /// Serializes claims so transfers start in pending order.
+    pub(super) claims: Mutex<()>,
     pub(super) controls: Mutex<BTreeMap<DownloadId, Arc<TransferControl>>>,
     // Serializes configuration replacements and speed previews so a preview
     // cannot overwrite a newer value read from a stale snapshot.
@@ -114,6 +116,14 @@ impl DownloadService {
     ) -> Result<MutexGuard<'_, BTreeMap<DownloadId, Arc<TransferControl>>>, ApplicationError> {
         self.inner
             .controls
+            .lock()
+            .map_err(|_| ApplicationError::LockPoisoned)
+    }
+
+    /// Returns the lock that serializes queue claims.
+    pub(super) fn claim_lock(&self) -> Result<MutexGuard<'_, ()>, ApplicationError> {
+        self.inner
+            .claims
             .lock()
             .map_err(|_| ApplicationError::LockPoisoned)
     }

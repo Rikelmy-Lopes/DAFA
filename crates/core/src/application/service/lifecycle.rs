@@ -66,6 +66,7 @@ impl DownloadService {
             config: RwLock::new(config),
             bandwidth,
             state: Mutex::new(state),
+            claims: Mutex::new(()),
             controls: Mutex::new(BTreeMap::new()),
             config_updates: Mutex::new(()),
             speed_requests: AtomicU64::new(0),

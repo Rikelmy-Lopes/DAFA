@@ -12,7 +12,7 @@ use crate::domain::download::{DownloadId, DownloadState};
 
 use super::extension::corrected_path;
 use super::helpers::{ensure_expected_state, has_capacity};
-use super::model::{DownloadService, PendingAction};
+use super::model::{DownloadService, PendingAction, PendingStart};
 use super::transfer::{ActiveTransfer, StartedTransfer, StopIntent, TransferControl, TransferSlot};
 
 /// One pending download that has been taken and reserved for a transfer.
@@ -71,16 +71,18 @@ impl DownloadService {
                 .downloads
                 .get_mut(id)
                 .ok_or(ApplicationError::DownloadNotFound)?;
+            ensure_expected_state(id, download.state(), action)?;
+            download.reset_progress(present)?;
+            download.begin_timing(now);
+            // Register and activate together so pause cannot observe a running
+            // download without a cancellation flag. The state lock is held, so
+            // pause cannot interleave between the transition and the controls.
+            self.controls()?.insert(id.clone(), control.clone());
+            slot.begin();
             match action {
                 PendingAction::Start => download.start()?,
                 PendingAction::Resume => download.resume()?,
             }
-            download.reset_progress(present)?;
-            download.begin_timing(now);
-            // Register and activate together so pause cannot observe a running
-            // download without a cancellation flag.
-            self.controls()?.insert(id.clone(), control.clone());
-            slot.begin();
         }
         Ok(Some((control, slot)))
     }
@@ -110,6 +112,10 @@ impl DownloadService {
 
     /// Takes the next pending download when capacity allows.
     fn claim_next(&self) -> Result<Option<ClaimedTransfer>, ApplicationError> {
+        // Hold the claim lock across the pop and the start reservation. Two
+        // pumps must not pop different entries and then race their starts:
+        // the later FIFO entry could otherwise reserve the slot first.
+        let _claim = self.claim_lock()?;
         loop {
             let next = {
                 let mut state = self.state()?;
@@ -136,13 +142,27 @@ impl DownloadService {
                 }
                 Ok(None) => {
                     // Another transfer took the last slot after the peek.
-                    if let Ok(mut state) = self.state() {
-                        state.pending.push_front(next);
+                    if self.requeue_if_waiting(&next) {
+                        return Ok(None);
                     }
-                    return Ok(None);
+                    // The download changed while begin reported no capacity.
+                    self.inner.ports.logger.debug(&format!(
+                        "dropped a queued start for {} after it left the queue",
+                        next.id.as_str()
+                    ));
                 }
                 Err(error) => {
-                    // The download was cancelled or removed while it waited.
+                    // A failed start can mean the entry is obsolete (cancelled,
+                    // removed or paused elsewhere) or that it could not start
+                    // right now. Only the first may be dropped; otherwise keep
+                    // it queued so a later pump or a freed slot can retry.
+                    if self.requeue_if_waiting(&next) {
+                        self.inner.ports.logger.debug(&format!(
+                            "deferred a queued start for {}: {error}",
+                            next.id.as_str()
+                        ));
+                        return Ok(None);
+                    }
                     self.inner
                         .ports
                         .logger
@@ -150,6 +170,28 @@ impl DownloadService {
                 }
             }
         }
+    }
+
+    /// Puts a failed claim back at the front when its download is still waiting.
+    ///
+    /// Returns false when the download is gone or no longer accepts the action,
+    /// which means the claim is obsolete and may be discarded.
+    fn requeue_if_waiting(&self, next: &PendingStart) -> bool {
+        let Ok(mut state) = self.state() else {
+            return false;
+        };
+        if state.pending.iter().any(|pending| pending.id == next.id) {
+            // A concurrent request already re-queued this download.
+            return true;
+        }
+        let Some(download) = state.downloads.get(&next.id) else {
+            return false;
+        };
+        if ensure_expected_state(&next.id, download.state(), next.action).is_err() {
+            return false;
+        }
+        state.pending.push_front(next.clone());
+        true
     }
 
     /// Starts every pending download that fits the limit, on its own worker thread.
@@ -479,13 +521,18 @@ impl DownloadService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::application::commands::test_support::{fixture_with, FailingTransport};
+    use crate::application::commands::test_support::{
+        fixture_with, fixture_with_timeout, wait_for_completion, FailingTransport, Gate,
+        GateTransport,
+    };
     use crate::application::config::Config;
     use crate::application::ports::{
         DownloadTransport, TransferOutcome, TransferRequest, TransportError,
     };
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
 
     /// Reports more bytes than the declared total, as a misbehaving server may.
     struct OverreportingTransport;
@@ -532,6 +579,59 @@ mod tests {
 
         let download = &test.service.list_downloads().expect("list")[0];
         assert_eq!(download.downloaded(), 4);
+    }
+
+    #[test]
+    fn a_start_that_waits_out_the_previous_transfer_stays_queued_and_retries() {
+        let gate = Arc::new(Gate::default());
+        let test = fixture_with_timeout(
+            Arc::new(GateTransport(gate.clone())),
+            Config {
+                max_concurrent_downloads: 1,
+                ..Config::default()
+            },
+            Duration::from_millis(50),
+        );
+        let id = test
+            .service
+            .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
+            .expect("queued");
+
+        let worker_service = test.service.clone();
+        let worker_id = id.clone();
+        let worker = thread::spawn(move || worker_service.start(&worker_id));
+        gate.wait_entered(1);
+
+        // The paused worker still owns the slot. Resuming must wait for it, not
+        // discard the request when the wait expires.
+        test.service.pause(&id).expect("pause");
+        test.service.resume_async(&id).expect("resume");
+        thread::sleep(Duration::from_millis(200));
+
+        let downloads = test.service.list_downloads().expect("list");
+        assert_eq!(downloads[0].state(), DownloadState::Queued);
+        assert!(
+            test.service
+                .state()
+                .expect("state")
+                .pending
+                .iter()
+                .any(|pending| pending.id == id),
+            "a start that fails before reserving the download must stay queued"
+        );
+        assert!(
+            test.logger.warnings().is_empty(),
+            "unexpected warnings: {:?}",
+            test.logger.warnings()
+        );
+
+        gate.release();
+        worker.join().expect("join").expect("start");
+        wait_for_completion(&test, 1);
+        assert_eq!(
+            test.service.list_downloads().expect("list")[0].state(),
+            DownloadState::Completed
+        );
     }
 
     #[test]
