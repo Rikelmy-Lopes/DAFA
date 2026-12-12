@@ -1,6 +1,9 @@
 //! Settings screen: preferences with save as the only primary action.
 
-use dafa_core::{nearest_speed_preset_index, speed_preset_index, LogLevel, ThemePreference};
+use dafa_core::{
+    nearest_speed_preset_index, speed_preset_index, LogLevel, ThemePreference,
+    MAX_CONCURRENT_DOWNLOADS,
+};
 use eframe::egui::{self, RichText};
 
 use crate::theme::Theme;
@@ -73,7 +76,10 @@ pub fn show(ui: &mut egui::Ui, view_model: &mut ViewModel, theme: &Theme) {
             ui.end_row();
 
             ui.label(max_concurrent);
-            ui.add(egui::DragValue::new(&mut draft.max_concurrent_downloads).range(1..=32));
+            ui.add(
+                egui::DragValue::new(&mut draft.max_concurrent_downloads)
+                    .range(1..=MAX_CONCURRENT_DOWNLOADS),
+            );
             ui.end_row();
 
             ui.label(segments);

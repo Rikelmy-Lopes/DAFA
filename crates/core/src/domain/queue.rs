@@ -3,6 +3,11 @@
 use crate::domain::download::DownloadId;
 use crate::domain::errors::DomainError;
 
+/// Largest number of simultaneous downloads the application allows.
+///
+/// The limit is a resource policy: each slot runs on its own worker thread.
+pub const MAX_CONCURRENT_DOWNLOADS: usize = 32;
+
 /// Ordered membership of downloads and the global concurrency limit.
 #[derive(Debug, Clone)]
 pub struct Queue {
@@ -15,6 +20,11 @@ impl Queue {
     pub fn new(max_concurrent: usize) -> Result<Self, DomainError> {
         if max_concurrent == 0 {
             return Err(DomainError::ZeroConcurrency);
+        }
+        if max_concurrent > MAX_CONCURRENT_DOWNLOADS {
+            return Err(DomainError::ConcurrencyTooLarge {
+                maximum: MAX_CONCURRENT_DOWNLOADS,
+            });
         }
         Ok(Self {
             order: Vec::new(),
@@ -31,6 +41,11 @@ impl Queue {
     pub fn set_max_concurrent(&mut self, max_concurrent: usize) -> Result<(), DomainError> {
         if max_concurrent == 0 {
             return Err(DomainError::ZeroConcurrency);
+        }
+        if max_concurrent > MAX_CONCURRENT_DOWNLOADS {
+            return Err(DomainError::ConcurrencyTooLarge {
+                maximum: MAX_CONCURRENT_DOWNLOADS,
+            });
         }
         self.max_concurrent = max_concurrent;
         Ok(())
@@ -100,5 +115,22 @@ mod tests {
 
         let mut queue = queue();
         assert!(queue.set_max_concurrent(0).is_err());
+    }
+
+    #[test]
+    fn concurrency_above_maximum_is_rejected() {
+        assert!(Queue::new(MAX_CONCURRENT_DOWNLOADS + 1).is_err());
+
+        let mut queue = queue();
+        assert!(queue
+            .set_max_concurrent(MAX_CONCURRENT_DOWNLOADS + 1)
+            .is_err());
+    }
+
+    #[test]
+    fn maximum_concurrency_is_accepted() {
+        let queue = Queue::new(MAX_CONCURRENT_DOWNLOADS).expect("maximum is valid");
+
+        assert_eq!(queue.max_concurrent(), MAX_CONCURRENT_DOWNLOADS);
     }
 }

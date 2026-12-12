@@ -6,6 +6,7 @@ use thiserror::Error;
 use crate::application::rate_limiter::{
     nearest_speed_preset_index, speed_preset_index, SPEED_PRESETS,
 };
+use crate::domain::queue::MAX_CONCURRENT_DOWNLOADS;
 
 /// Colour theme preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +80,11 @@ impl Config {
         if self.max_concurrent_downloads == 0 {
             return Err(ConfigError::ZeroConcurrency);
         }
+        if self.max_concurrent_downloads > MAX_CONCURRENT_DOWNLOADS {
+            return Err(ConfigError::ConcurrencyTooLarge {
+                maximum: MAX_CONCURRENT_DOWNLOADS,
+            });
+        }
         if self.segment_count == 0 {
             return Err(ConfigError::ZeroSegments);
         }
@@ -90,7 +96,9 @@ impl Config {
         if self.locale.trim().is_empty() {
             self.locale = Self::default().locale;
         }
-        if self.max_concurrent_downloads == 0 {
+        if self.max_concurrent_downloads == 0
+            || self.max_concurrent_downloads > MAX_CONCURRENT_DOWNLOADS
+        {
             self.max_concurrent_downloads = Self::default().max_concurrent_downloads;
         }
         if self.segment_count == 0 {
@@ -111,9 +119,15 @@ pub enum ConfigError {
     /// The locale is blank.
     #[error("locale must not be empty")]
     EmptyLocale,
-    /// The download limit is zero.
+    /// The concurrency limit is zero.
     #[error("max_concurrent_downloads must be positive")]
     ZeroConcurrency,
+    /// The concurrency limit is above the supported maximum.
+    #[error("max_concurrent_downloads must not exceed {maximum}")]
+    ConcurrencyTooLarge {
+        /// Largest accepted concurrency.
+        maximum: usize,
+    },
     /// The segment count is zero.
     #[error("segment_count must be positive")]
     ZeroSegments,
@@ -155,6 +169,33 @@ mod tests {
         };
 
         assert_eq!(config.validate(), Err(ConfigError::ZeroConcurrency));
+    }
+
+    #[test]
+    fn concurrency_above_maximum_is_rejected() {
+        let config = Config {
+            max_concurrent_downloads: MAX_CONCURRENT_DOWNLOADS + 1,
+            ..Config::default()
+        };
+
+        assert_eq!(
+            config.validate(),
+            Err(ConfigError::ConcurrencyTooLarge {
+                maximum: MAX_CONCURRENT_DOWNLOADS,
+            })
+        );
+    }
+
+    #[test]
+    fn sanitized_restores_concurrency_above_maximum() {
+        let config = Config {
+            max_concurrent_downloads: 1024,
+            ..Config::default()
+        };
+
+        let sanitized = config.sanitized();
+
+        assert_eq!(sanitized.max_concurrent_downloads, 2);
     }
 
     #[test]

@@ -191,6 +191,24 @@ mod tests {
     }
 
     #[test]
+    fn concurrency_above_maximum_falls_back_to_default() {
+        let (_directory, repository) = repository();
+        fs::write(
+            repository.file_path(),
+            format!(
+                r#"{{"locale":"en","theme":"dark","max_concurrent_downloads":{},"segment_count":6}}"#,
+                crate::domain::queue::MAX_CONCURRENT_DOWNLOADS + 1
+            ),
+        )
+        .expect("write");
+
+        let config = repository.load().expect("load").value;
+
+        assert_eq!(config.max_concurrent_downloads, 2);
+        assert_eq!(config.segment_count, 6);
+    }
+
+    #[test]
     fn missing_speed_limit_defaults_to_unlimited() {
         let (_directory, repository) = repository();
         fs::write(

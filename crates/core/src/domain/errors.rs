@@ -34,6 +34,12 @@ pub enum DomainError {
     /// A queue limit outside the supported range was requested.
     #[error("concurrency limit must be at least one")]
     ZeroConcurrency,
+    /// A queue limit above the supported maximum was requested.
+    #[error("concurrency limit must not exceed {maximum}")]
+    ConcurrencyTooLarge {
+        /// Largest accepted concurrency.
+        maximum: usize,
+    },
     /// A queue operation referenced a download that is not a member.
     #[error("download is not part of the queue")]
     NotQueued,

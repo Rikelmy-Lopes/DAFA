@@ -46,6 +46,7 @@ pub use application::service::{prefers_dark, DownloadService, ServicePorts};
 pub use application::settings::SettingsService;
 pub use domain::download::{Download, DownloadId, DownloadSnapshot, DownloadState};
 pub use domain::errors::DomainError;
+pub use domain::queue::MAX_CONCURRENT_DOWNLOADS;
 pub use infrastructure::catalog::{Catalog, CatalogError};
 pub use infrastructure::config_repository::JsonConfigRepository;
 pub use infrastructure::download_repository::JsonDownloadRepository;

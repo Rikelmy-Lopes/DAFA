@@ -90,6 +90,7 @@ mod tests {
         fixture, fixture_with, Fixture, Gate, GateTransport,
     };
     use crate::domain::download::DownloadState;
+    use crate::domain::queue::MAX_CONCURRENT_DOWNLOADS;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::thread;
@@ -195,6 +196,24 @@ mod tests {
         assert_eq!(
             test.service.config().expect("config").download_speed_limit,
             9 * 1024
+        );
+    }
+
+    #[test]
+    fn apply_config_rejects_concurrency_above_maximum() {
+        let test = fixture();
+        let config = Config {
+            max_concurrent_downloads: MAX_CONCURRENT_DOWNLOADS + 1,
+            ..Config::default()
+        };
+
+        assert!(test.service.apply_config(&config).is_err());
+        assert_eq!(
+            test.service
+                .config()
+                .expect("config")
+                .max_concurrent_downloads,
+            Config::default().max_concurrent_downloads
         );
     }
 
