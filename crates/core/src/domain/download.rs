@@ -362,10 +362,7 @@ impl Download {
         let allowed = match self.state {
             DownloadState::Added => matches!(
                 next,
-                DownloadState::Running
-                    | DownloadState::Paused
-                    | DownloadState::Cancelled
-                    | DownloadState::Queued
+                DownloadState::Running | DownloadState::Cancelled | DownloadState::Queued
             ),
             DownloadState::Queued => matches!(
                 next,
@@ -457,7 +454,6 @@ mod tests {
 
         let allowed = [
             (DownloadState::Added, DownloadState::Running),
-            (DownloadState::Added, DownloadState::Paused),
             (DownloadState::Added, DownloadState::Queued),
             (DownloadState::Added, DownloadState::Cancelled),
             (DownloadState::Queued, DownloadState::Running),

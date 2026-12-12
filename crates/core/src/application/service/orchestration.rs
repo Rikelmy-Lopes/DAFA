@@ -518,6 +518,7 @@ mod tests {
         {
             let mut state = test.service.state().expect("state");
             let download = state.downloads.get_mut(&id).expect("download");
+            download.start().expect("start");
             download.pause().expect("pause");
             download
                 .record_progress(9, Some(10))

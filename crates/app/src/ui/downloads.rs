@@ -221,11 +221,6 @@ fn menu_items(
         ],
         DownloadState::Queued => vec![
             (
-                RowIcon::Play,
-                "downloads.menu.start",
-                DownloadAction::Start(id.clone()),
-            ),
-            (
                 RowIcon::Pause,
                 "downloads.menu.pause_queue",
                 DownloadAction::Pause(id.clone()),
@@ -443,13 +438,13 @@ mod tests {
     }
 
     #[test]
-    fn queued_row_can_be_started() {
+    fn queued_row_can_be_paused() {
         let id = DownloadId::new("dl-1").expect("valid id");
         let items = menu_items(DownloadState::Queued, &id);
 
         assert!(items
             .iter()
-            .any(|(_, _, action)| matches!(action, DownloadAction::Start(start) if start == &id)));
+            .any(|(_, _, action)| matches!(action, DownloadAction::Pause(pause) if pause == &id)));
     }
 
     #[test]

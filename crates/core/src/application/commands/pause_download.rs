@@ -31,7 +31,7 @@ mod tests {
     use super::*;
     use crate::application::commands::start_download::StartDownload;
     use crate::application::commands::test_support::{
-        fixture, fixture_with, fixture_with_clock, CompletionClock, CompletionTransport, Gate,
+        fixture_with, fixture_with_clock, CompletionClock, CompletionTransport, Gate,
         GateTransport, GatedTransport,
     };
     use crate::application::config::Config;
@@ -67,18 +67,38 @@ mod tests {
 
     #[test]
     fn pauses_a_queued_download() {
-        let test = fixture();
-        let id = test
+        let gate = Arc::new(Gate::default());
+        let test = fixture_with(
+            Arc::new(GateTransport(gate.clone())),
+            Config {
+                max_concurrent_downloads: 1,
+                ..Config::default()
+            },
+        );
+        let first = test
             .service
             .queue_download("https://example.test/a.bin", PathBuf::from("a.bin"))
-            .expect("queued");
-
-        PauseDownload::new(id)
+            .expect("first");
+        let second = test
+            .service
+            .queue_download("https://example.test/b.bin", PathBuf::from("b.bin"))
+            .expect("second");
+        let context = test.context();
+        let worker = std::thread::spawn(move || StartDownload::new(first).execute(&context));
+        gate.wait_entered(1);
+        StartDownload::new(second.clone())
             .execute(&test.context())
-            .expect("pause");
+            .expect("second queued");
+
+        PauseDownload::new(second)
+            .execute(&test.context())
+            .expect("pause queued");
+
+        gate.release();
+        worker.join().expect("join").expect("first");
 
         assert_eq!(
-            test.service.list_downloads().expect("list")[0].state(),
+            test.service.list_downloads().expect("list")[1].state(),
             DownloadState::Paused
         );
     }
