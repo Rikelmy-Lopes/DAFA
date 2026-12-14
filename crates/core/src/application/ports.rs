@@ -21,6 +21,9 @@ pub enum TransportError {
     /// The server ignored a byte-range request and sent the whole representation.
     #[error("server ignored the byte range request")]
     RangeIgnored,
+    /// The server answered a range request with bytes outside the requested range.
+    #[error("server returned bytes outside the requested range")]
+    RangeMismatch,
     /// The request was cancelled by the application.
     #[error("transfer cancelled")]
     Cancelled,

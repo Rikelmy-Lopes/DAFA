@@ -476,7 +476,7 @@ impl ParallelHttpTransport {
                     return Ok((downloaded, validator));
                 }
                 let _ = writer.finish();
-                return Err(TransportError::Network("range not satisfiable".to_owned()));
+                return Err(TransportError::HttpStatus(status.as_u16()));
             }
 
             if !status.is_success() {
@@ -509,9 +509,7 @@ impl ParallelHttpTransport {
             });
             if status != StatusCode::PARTIAL_CONTENT || !range_matches {
                 let _ = writer.finish();
-                return Err(TransportError::Network(
-                    "segment response does not match the requested range".to_owned(),
-                ));
+                return Err(TransportError::RangeMismatch);
             }
 
             if let Some(current) = validator_from_headers(response.headers()) {
@@ -997,6 +995,21 @@ fn verify_segments(
     Ok(())
 }
 
+/// Returns true when a failed parallel transfer may safely restart as one stream.
+///
+/// Only a server that refuses or mis-serves byte ranges makes the parallel
+/// strategy unusable. Any other failure keeps the partial file and its manifest,
+/// so a later attempt resumes the same parallel session from its bytes.
+fn fallback_is_safe(error: &TransportError) -> bool {
+    match error {
+        TransportError::RangeIgnored | TransportError::RangeMismatch => true,
+        // A 4xx on a ranged request, including 416 when the validator or the
+        // size changed, means the server will not serve the parts asked for.
+        TransportError::HttpStatus(status) => (400..500).contains(status),
+        TransportError::Network(_) | TransportError::Cancelled => false,
+    }
+}
+
 /// Returns true when a source is safe to split into parallel parts.
 fn should_use_parallel(size: Option<u64>, supports_ranges: bool, segment_count: usize) -> bool {
     supports_ranges && segment_count > 1 && size.is_some_and(|size| size > 1024 * 1024)
@@ -1168,16 +1181,17 @@ impl DownloadTransport for ParallelHttpTransport {
 
         match self.download_parallel(request, &probe, on_progress, cancelled) {
             Ok(outcome) => Ok(outcome),
-            Err(TransportError::Cancelled) => Err(TransportError::Cancelled),
-            Err(error) => {
-                // A server may limit or block multiple connections. Discard the
-                // partial parallel state and retry as a single stream.
+            Err(error) if fallback_is_safe(&error) => {
+                // The server cannot serve the parts we ask for. Discard the
+                // partial parallel state and fetch the file over one stream.
                 let _ = self.storage.reset(&request.destination);
-                match self.download_single(request, &probe, on_progress, cancelled) {
-                    Ok(outcome) => Ok(outcome),
-                    Err(_) => Err(error),
-                }
+                // Report the fallback's own failure: a cancel or a network
+                // error during the retry is what the caller must see.
+                self.download_single(request, &probe, on_progress, cancelled)
             }
+            // Retryable failures keep every downloaded byte and the manifest so
+            // the next attempt continues the same parallel session.
+            Err(error) => Err(error),
         }
     }
 }
@@ -1533,7 +1547,63 @@ mod tests {
 
         let result = download_one_segment(&server, &destination, (0, 9));
 
+        assert_eq!(result, Err(TransportError::RangeMismatch));
+    }
+
+    #[test]
+    fn fallback_runs_only_when_the_server_cannot_serve_ranges() {
+        assert!(fallback_is_safe(&TransportError::RangeIgnored));
+        assert!(fallback_is_safe(&TransportError::RangeMismatch));
+        assert!(fallback_is_safe(&TransportError::HttpStatus(403)));
+        assert!(fallback_is_safe(&TransportError::HttpStatus(416)));
+        assert!(!fallback_is_safe(&TransportError::HttpStatus(500)));
+        assert!(!fallback_is_safe(&TransportError::Network(
+            "connection reset".to_owned()
+        )));
+        assert!(!fallback_is_safe(&TransportError::Cancelled));
+    }
+
+    #[test]
+    fn an_overlong_range_falls_back_to_a_single_stream() {
+        let body: Vec<u8> = (0..(2 * 1024 * 1024)).map(|i| (i % 97) as u8).collect();
+        let server = RangeServer::start_overlong(body.clone());
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("overlong.bin");
+        let transport = ParallelHttpTransport::new(Arc::new(FsStorage)).expect("transport");
+        let request = test_request(&server.url, &destination, 4);
+
+        let outcome = transport
+            .download(&request, &mut |_, _| {}, &|| false)
+            .expect("download");
+
+        assert_eq!(outcome.downloaded, body.len() as u64);
+        assert_eq!(std::fs::read(&destination).expect("read"), body);
+    }
+
+    #[test]
+    fn a_retryable_segment_failure_keeps_its_progress_for_resume() {
+        let body: Vec<u8> = (0..(2 * 1024 * 1024u32))
+            .map(|i| (i.wrapping_mul(2654435761) >> 16) as u8)
+            .collect();
+        let server = RangeServer::start_truncating(body.clone());
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("truncated.bin");
+        let transport = ParallelHttpTransport::new(Arc::new(FsStorage)).expect("transport");
+        let request = test_request(&server.url, &destination, 4);
+
+        let result = transport.download(&request, &mut |_, _| {}, &|| false);
+
+        // The transient failure is the real one, not a fallback's second error.
         assert!(matches!(result, Err(TransportError::Network(_))));
+        let progress_path = FsStorage::progress_path(&destination).expect("progress path");
+        let saved = SegmentProgress::load(&progress_path)
+            .expect("load")
+            .expect("manifest kept for the next attempt");
+        assert!(saved.total_downloaded() > 0);
+        assert!(saved.total_downloaded() < body.len() as u64);
+        assert!(FsStorage::random_access_path(&destination)
+            .expect("random access path")
+            .exists());
     }
 
     #[test]
@@ -1592,6 +1662,7 @@ mod tests {
                 honor_ranges,
                 close_after,
                 false,
+                false,
                 Arc::new(Mutex::new(Vec::new())),
                 None,
             )
@@ -1603,6 +1674,7 @@ mod tests {
                 body,
                 true,
                 true,
+                false,
                 false,
                 Arc::new(Mutex::new(Vec::new())),
                 Some(delay),
@@ -1616,6 +1688,20 @@ mod tests {
                 true,
                 true,
                 true,
+                false,
+                Arc::new(Mutex::new(Vec::new())),
+                None,
+            )
+        }
+
+        /// Promises a full segment but closes the body halfway through it.
+        fn start_truncating(body: Vec<u8>) -> Self {
+            Self::start_with_mode(
+                body,
+                true,
+                true,
+                false,
+                true,
                 Arc::new(Mutex::new(Vec::new())),
                 None,
             )
@@ -1627,7 +1713,7 @@ mod tests {
             close_after: bool,
             hits: Arc<Mutex<Vec<(u64, u64)>>>,
         ) -> Self {
-            Self::start_with_mode(body, honor_ranges, close_after, false, hits, None)
+            Self::start_with_mode(body, honor_ranges, close_after, false, false, hits, None)
         }
 
         fn start_with_mode(
@@ -1635,6 +1721,7 @@ mod tests {
             honor_ranges: bool,
             close_after: bool,
             overlong: bool,
+            truncate: bool,
             hits: Arc<Mutex<Vec<(u64, u64)>>>,
             chunk_delay: Option<Duration>,
         ) -> Self {
@@ -1664,6 +1751,7 @@ mod tests {
                         honor_ranges,
                         close_after,
                         overlong,
+                        truncate,
                         &hits,
                         chunk_delay,
                     );
@@ -1691,12 +1779,14 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_connection(
         stream: &mut std::net::TcpStream,
         body: &[u8],
         honor_ranges: bool,
         close_after: bool,
         overlong: bool,
+        truncate: bool,
         hits: &Mutex<Vec<(u64, u64)>>,
         chunk_delay: Option<Duration>,
     ) -> std::io::Result<()> {
@@ -1754,6 +1844,12 @@ mod tests {
                 );
                 stream.write_all(header.as_bytes())?;
                 if write_body {
+                    // Half a body with a full-length header: the client sees an
+                    // unexpected end of stream, which is a retryable failure.
+                    if truncate && slice.len() > 2 {
+                        write_body_slowly(stream, &slice[..slice.len() / 2], chunk_delay)?;
+                        return stream.flush();
+                    }
                     write_body_slowly(stream, slice, chunk_delay)?;
                 }
                 return stream.flush();
