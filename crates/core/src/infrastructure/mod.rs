@@ -13,3 +13,12 @@ pub mod storage;
 pub mod system;
 pub mod system_opener;
 pub mod transport;
+
+// Parallel transport internal modules
+mod bandwidth;
+mod fallback;
+mod http_headers;
+mod probe;
+mod retry;
+mod segment;
+mod segment_utils;
