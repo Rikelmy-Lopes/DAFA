@@ -12,8 +12,8 @@ use reqwest::header::{
 use reqwest::StatusCode;
 
 use crate::application::ports::{
-    BandwidthLimiter, DownloadStorage, DownloadTransport, RandomAccessWriter, SourceMetadata,
-    TransferOutcome, TransferRequest, TransportError,
+    BandwidthLimiter, DownloadStorage, DownloadTransport, PartialLayout, RandomAccessWriter,
+    SourceMetadata, TransferOutcome, TransferRequest, TransportError,
 };
 use crate::domain::download::DownloadId;
 use crate::infrastructure::segment_progress::{compute_sha256, SegmentProgress};
@@ -245,7 +245,7 @@ impl ParallelHttpTransport {
             .map_err(|e| TransportError::Network(e.to_string()))?;
         let partial_len = self
             .storage
-            .existing_len(&request.destination)
+            .random_access_len(&request.destination)
             .map_err(|e| TransportError::Network(e.to_string()))?;
         // An unreadable manifest is as useless as a stale one: drop it instead of
         // failing a download that can simply start from the beginning.
@@ -407,6 +407,7 @@ impl ParallelHttpTransport {
             total_size,
             Some(total_size),
             probe.extension.clone(),
+            PartialLayout::RandomAccess,
         )
     }
 
@@ -594,14 +595,17 @@ impl ParallelHttpTransport {
         on_progress: &mut dyn FnMut(u64, Option<u64>),
         cancelled: &dyn Fn() -> bool,
     ) -> Result<TransferOutcome, TransportError> {
-        // Single-stream mode never resumes from segment progress; clear it so a
-        // later parallel attempt does not trust stale offsets.
+        // Read the resume state before dropping the segment manifest. The
+        // manifest, and any preallocated partial beside it, marks bytes that the
+        // append layout must not resume; removing it first would hide that.
         let progress_path = self
             .storage
             .progress_path(&request.destination)
             .map_err(|e| TransportError::Network(e.to_string()))?;
-        SegmentProgress::remove(&progress_path).ok();
         let resume = self.resolve_resume(&request.destination)?;
+        // Single-stream mode never resumes from segment progress; clear it so a
+        // later parallel attempt does not trust stale offsets.
+        SegmentProgress::remove(&progress_path).ok();
         let response = self
             .build_resume_request(request, &resume)
             .send()
@@ -675,6 +679,7 @@ impl ParallelHttpTransport {
                     resume.existing,
                     Some(resume.existing),
                     None,
+                    PartialLayout::Append,
                 )?;
                 return Ok(Validated::Complete(outcome));
             }
@@ -832,23 +837,30 @@ impl ParallelHttpTransport {
             }
         }
         if status.is_success() {
-            self.publish_completed_file(request, offset, total, sniffer.into_extension())
+            self.publish_completed_file(
+                request,
+                offset,
+                total,
+                sniffer.into_extension(),
+                PartialLayout::Append,
+            )
         } else {
             Err(TransportError::HttpStatus(status.as_u16()))
         }
     }
 
-    /// Publishes the completed file.
+    /// Publishes the completed file of the layout that wrote it.
     fn publish_completed_file(
         &self,
         request: &TransferRequest,
         downloaded: u64,
         total: Option<u64>,
         extension: Option<String>,
+        layout: PartialLayout,
     ) -> Result<TransferOutcome, TransportError> {
         let destination = self
             .storage
-            .finalize(&request.destination)
+            .finalize(&request.destination, layout)
             .map_err(|e| TransportError::Network(e.to_string()))?;
         Ok(TransferOutcome {
             downloaded,
@@ -1691,9 +1703,51 @@ mod tests {
             writer.write_at(0, b"aaaa").expect("write first half");
             writer.finish().expect("finish");
         }
-        let partial = FsStorage::partial_path(&destination).expect("partial");
+        let partial = FsStorage::random_access_path(&destination).expect("partial");
         let contents = std::fs::read(partial).expect("read");
         assert_eq!(contents, b"aaaabbbb");
+    }
+
+    #[test]
+    fn single_stream_never_resumes_a_preallocated_partial() {
+        let body: Vec<u8> = (0..(2 * 1024 * 1024u32))
+            .map(|i| (i.wrapping_mul(2654435761) >> 16) as u8)
+            .collect();
+        let server = RangeServer::start(body.clone(), true, true);
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("legacy.bin");
+
+        // A paused parallel download from an older build left a sparse `.part`
+        // at its full size and the manifest that describes it.
+        std::fs::write(
+            FsStorage::partial_path(&destination).expect("partial"),
+            vec![0_u8; body.len()],
+        )
+        .expect("sparse partial");
+        let mut progress = SegmentProgress::new(body.len() as u64, 4);
+        progress.update_segment(0, (body.len() / 4) as u64);
+        progress
+            .save(&FsStorage::progress_path(&destination).expect("progress path"))
+            .expect("save");
+
+        let transport = ParallelHttpTransport::new(Arc::new(FsStorage)).expect("transport");
+        let request = test_request(&server.url, &destination, 1);
+        let probe = ProbeResult {
+            size: Some(body.len() as u64),
+            supports_ranges: true,
+            file_name: None,
+            extension: None,
+            expected_hash: None,
+        };
+
+        let outcome = transport
+            .download_single(&request, &probe, &mut |_, _| {}, &|| false)
+            .expect("download");
+
+        // Still a 416-triggered publish would rename the sparse file and report
+        // success, so the bytes themselves must match the source.
+        assert_eq!(outcome.downloaded, body.len() as u64);
+        assert_eq!(std::fs::read(&destination).expect("read"), body);
     }
 
     #[test]

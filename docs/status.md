@@ -18,7 +18,7 @@ The repository now contains the Rust workspace described by the design documents
 - Download list persisted to `downloads.json` outside the configuration, restored on startup with paused downloads resumable after a restart.
 - `AppPaths` for Windows and Linux configuration, log and download locations.
 - Tracing logger with daily rotation, bounded retention and a flush guard.
-- Filesystem storage using sibling `.part` files with resume and atomic publication.
+- Filesystem storage with separate append `.part` and preallocated `.pdl` layouts, resume and atomic publication.
 - Numbered destination allocation: a download never overwrites an existing or already tracked file name.
 - HTTP transport with range-based resume, `If-Range` validators and cooperative cancellation.
 - File extension correction on completion, using the response content type or magic bytes, so captured images open in normal viewers.

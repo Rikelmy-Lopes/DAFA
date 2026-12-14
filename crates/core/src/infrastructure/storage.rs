@@ -4,9 +4,18 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::application::ports::{DownloadStorage, PartialWriter, RandomAccessWriter, StorageError};
+use crate::application::ports::{
+    DownloadStorage, PartialLayout, PartialWriter, RandomAccessWriter, StorageError,
+};
 
+/// Suffix of the append partial file.
 const PARTIAL_SUFFIX: &str = ".part";
+/// Suffix of the preallocated random-access partial file.
+///
+/// The append and random-access layouts must never share a file: a
+/// preallocated file is at its full size before any byte arrives, so reading
+/// it as appended bytes would claim a download that never happened.
+const RANDOM_ACCESS_SUFFIX: &str = ".pdl";
 const VALIDATOR_SUFFIX: &str = ".validator";
 const PROGRESS_SUFFIX: &str = ".segments.json";
 
@@ -56,9 +65,14 @@ impl RandomAccessWriter for FsRandomAccessWriter {
 pub struct FsStorage;
 
 impl FsStorage {
-    /// Returns the partial path used for a destination.
+    /// Returns the append partial path used for a destination.
     pub fn partial_path(destination: &Path) -> Result<PathBuf, StorageError> {
         Self::sidecar_path(destination, PARTIAL_SUFFIX)
+    }
+
+    /// Returns the preallocated partial path used for a destination.
+    pub fn random_access_path(destination: &Path) -> Result<PathBuf, StorageError> {
+        Self::sidecar_path(destination, RANDOM_ACCESS_SUFFIX)
     }
 
     /// Returns the sidecar path that stores the resume validator.
@@ -79,6 +93,15 @@ impl FsStorage {
         Ok(base.with_file_name(name))
     }
 
+    /// Returns the partial path of one layout.
+    fn layout_path(destination: &Path, layout: PartialLayout) -> Result<PathBuf, StorageError> {
+        match layout {
+            PartialLayout::Append => Self::partial_path(destination),
+            PartialLayout::RandomAccess => Self::random_access_path(destination),
+        }
+    }
+
+    /// Removes a file, treating a missing file as success.
     fn remove_file(path: &Path) -> Result<(), StorageError> {
         match fs::remove_file(path) {
             Ok(()) => Ok(()),
@@ -87,10 +110,29 @@ impl FsStorage {
         }
     }
 
-    /// Removes the partial file and every sidecar that describes it.
+    /// Reports whether a path exists, treating a missing path as absent.
+    fn path_exists(path: &Path) -> Result<bool, StorageError> {
+        match fs::metadata(path) {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(StorageError::Io(error.to_string())),
+        }
+    }
+
+    /// Returns the length of a file, treating a missing file as zero.
+    fn file_len(path: &Path) -> Result<u64, StorageError> {
+        match fs::metadata(path) {
+            Ok(metadata) => Ok(metadata.len()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(error) => Err(StorageError::Io(error.to_string())),
+        }
+    }
+
+    /// Removes both partial layouts and every sidecar that describes them.
     fn remove_sidecars(destination: &Path) -> Result<(), StorageError> {
         for path in [
             Self::partial_path(destination)?,
+            Self::random_access_path(destination)?,
             Self::validator_path(destination)?,
             Self::progress_path(destination)?,
         ] {
@@ -102,12 +144,19 @@ impl FsStorage {
 
 impl DownloadStorage for FsStorage {
     fn existing_len(&self, destination: &Path) -> Result<u64, StorageError> {
-        let partial = Self::partial_path(destination)?;
-        match fs::metadata(partial) {
-            Ok(metadata) => Ok(metadata.len()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
-            Err(error) => Err(StorageError::Io(error.to_string())),
+        // A random-access partial or its manifest means the append layout owns
+        // nothing here. Report zero so the append path starts over instead of
+        // trusting a file that was preallocated to its full size.
+        if Self::path_exists(&Self::random_access_path(destination)?)?
+            || Self::path_exists(&Self::progress_path(destination)?)?
+        {
+            return Ok(0);
         }
+        Self::file_len(&Self::partial_path(destination)?)
+    }
+
+    fn random_access_len(&self, destination: &Path) -> Result<u64, StorageError> {
+        Self::file_len(&Self::random_access_path(destination)?)
     }
 
     fn progress_path(&self, destination: &Path) -> Result<PathBuf, StorageError> {
@@ -136,7 +185,7 @@ impl DownloadStorage for FsStorage {
         destination: &Path,
         size: u64,
     ) -> Result<Box<dyn RandomAccessWriter>, StorageError> {
-        let partial = Self::partial_path(destination)?;
+        let partial = Self::random_access_path(destination)?;
         if let Some(parent) = partial.parent() {
             fs::create_dir_all(parent).map_err(|error| StorageError::Io(error.to_string()))?;
         }
@@ -191,13 +240,23 @@ impl DownloadStorage for FsStorage {
         }
     }
 
-    fn finalize(&self, destination: &Path) -> Result<PathBuf, StorageError> {
-        let partial = Self::partial_path(destination)?;
+    fn finalize(&self, destination: &Path, layout: PartialLayout) -> Result<PathBuf, StorageError> {
+        let partial = Self::layout_path(destination, layout)?;
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent).map_err(|error| StorageError::Io(error.to_string()))?;
         }
         Self::remove_file(&Self::validator_path(destination)?)?;
         Self::remove_file(&Self::progress_path(destination)?)?;
+        // The unpublished layout is stale once this transfer publishes. Remove
+        // it so it can never be mistaken for the next resume of the other mode.
+        let stale = Self::layout_path(
+            destination,
+            match layout {
+                PartialLayout::Append => PartialLayout::RandomAccess,
+                PartialLayout::RandomAccess => PartialLayout::Append,
+            },
+        )?;
+        Self::remove_file(&stale)?;
         // A file created after the queue check must survive: publish beside it
         // under the next free name instead of replacing it.
         let target =
@@ -253,7 +312,9 @@ mod tests {
         append(&storage, &destination, b"hello ");
         append(&storage, &destination, b"world");
         assert_eq!(storage.existing_len(&destination).expect("len"), 11);
-        storage.finalize(&destination).expect("finalize");
+        storage
+            .finalize(&destination, PartialLayout::Append)
+            .expect("finalize");
 
         assert_eq!(fs::read(&destination).expect("read"), b"hello world");
         assert!(!FsStorage::partial_path(&destination)
@@ -269,7 +330,9 @@ mod tests {
         append(&storage, &destination, b"server");
         fs::write(&destination, b"user").expect("write existing");
 
-        let published = storage.finalize(&destination).expect("finalize");
+        let published = storage
+            .finalize(&destination, PartialLayout::Append)
+            .expect("finalize");
 
         assert_eq!(published, directory.path().join("file-1.bin"));
         assert_eq!(fs::read(&destination).expect("read existing"), b"user");
@@ -335,7 +398,9 @@ mod tests {
             .save_resume_validator(&destination, Some("\"abc\""))
             .expect("save");
 
-        storage.finalize(&destination).expect("finalize");
+        storage
+            .finalize(&destination, PartialLayout::Append)
+            .expect("finalize");
 
         assert_eq!(storage.resume_validator(&destination).expect("read"), None);
     }
@@ -397,7 +462,9 @@ mod tests {
             .expect("save progress");
         append(&storage, &destination, b"data");
 
-        storage.finalize(&destination).expect("finalize");
+        storage
+            .finalize(&destination, PartialLayout::Append)
+            .expect("finalize");
 
         assert!(!progress.exists());
     }
@@ -408,7 +475,9 @@ mod tests {
         let destination = directory.path().join("file.bin");
         let storage = FsStorage;
         append(&storage, &destination, b"data");
-        storage.finalize(&destination).expect("finalize");
+        storage
+            .finalize(&destination, PartialLayout::Append)
+            .expect("finalize");
 
         storage.discard(&destination).expect("discard");
 
@@ -478,5 +547,104 @@ mod tests {
             .expect("unique destination");
 
         assert_eq!(available, directory.path().join("file-1.bin"));
+    }
+
+    #[test]
+    fn preallocated_partial_is_not_reported_as_appended_bytes() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("file.bin");
+        let storage = FsStorage;
+
+        storage
+            .preallocate(&destination, 1000)
+            .expect("preallocate")
+            .finish()
+            .expect("finish");
+
+        assert_eq!(storage.existing_len(&destination).expect("len"), 0);
+        assert_eq!(storage.random_access_len(&destination).expect("len"), 1000);
+    }
+
+    #[test]
+    fn legacy_sparse_partial_beside_a_manifest_is_not_resumed() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("file.bin");
+        let storage = FsStorage;
+        // A previous build preallocated into `.part` and left a manifest.
+        fs::write(
+            FsStorage::partial_path(&destination).expect("partial"),
+            vec![0_u8; 1000],
+        )
+        .expect("write partial");
+        SegmentProgress::new(1000, 4)
+            .save(&FsStorage::progress_path(&destination).expect("progress path"))
+            .expect("save progress");
+
+        assert_eq!(storage.existing_len(&destination).expect("len"), 0);
+    }
+
+    #[test]
+    fn finalize_publishes_the_random_access_partial() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("file.bin");
+        let storage = FsStorage;
+        {
+            let mut writer = storage.preallocate(&destination, 6).expect("preallocate");
+            writer.write_at(0, b"abcdef").expect("write");
+            writer.finish().expect("finish");
+        }
+
+        storage
+            .finalize(&destination, PartialLayout::RandomAccess)
+            .expect("finalize");
+
+        assert_eq!(fs::read(&destination).expect("read"), b"abcdef");
+        assert!(!FsStorage::random_access_path(&destination)
+            .expect("path")
+            .exists());
+    }
+
+    #[test]
+    fn finalize_removes_the_partial_of_the_other_layout() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("file.bin");
+        let storage = FsStorage;
+        storage
+            .preallocate(&destination, 6)
+            .expect("preallocate")
+            .finish()
+            .expect("finish");
+        append(&storage, &destination, b"abcdef");
+
+        storage
+            .finalize(&destination, PartialLayout::Append)
+            .expect("finalize");
+
+        assert!(!FsStorage::random_access_path(&destination)
+            .expect("path")
+            .exists());
+        assert_eq!(fs::read(&destination).expect("read"), b"abcdef");
+    }
+
+    #[test]
+    fn reset_removes_both_partial_layouts() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("file.bin");
+        let storage = FsStorage;
+        storage
+            .preallocate(&destination, 6)
+            .expect("preallocate")
+            .finish()
+            .expect("finish");
+        append(&storage, &destination, b"data");
+
+        storage.reset(&destination).expect("reset");
+
+        assert!(!FsStorage::partial_path(&destination)
+            .expect("path")
+            .exists());
+        assert!(!FsStorage::random_access_path(&destination)
+            .expect("path")
+            .exists());
     }
 }

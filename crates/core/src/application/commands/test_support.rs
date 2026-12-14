@@ -444,6 +444,10 @@ impl DownloadStorage for MemoryStorage {
             .unwrap_or(&0))
     }
 
+    fn random_access_len(&self, _destination: &Path) -> Result<u64, StorageError> {
+        Ok(0)
+    }
+
     fn progress_path(&self, destination: &Path) -> Result<PathBuf, StorageError> {
         let file_name = destination
             .file_name()
@@ -498,7 +502,11 @@ impl DownloadStorage for MemoryStorage {
         Ok(())
     }
 
-    fn finalize(&self, destination: &Path) -> Result<PathBuf, StorageError> {
+    fn finalize(
+        &self,
+        destination: &Path,
+        _layout: crate::application::ports::PartialLayout,
+    ) -> Result<PathBuf, StorageError> {
         self.validators.lock().expect("lock").remove(destination);
         let mut files = self.files.lock().expect("lock");
         let target = crate::application::naming::unique_path(destination, |candidate| {

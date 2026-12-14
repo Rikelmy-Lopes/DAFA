@@ -15,8 +15,8 @@ use percent_encoding::percent_decode_str;
 
 use crate::application::media::{content_type_extension, sniff_image_extension};
 use crate::application::ports::{
-    BandwidthLimiter, DownloadStorage, DownloadTransport, SourceMetadata, TransferOutcome,
-    TransferRequest, TransportError,
+    BandwidthLimiter, DownloadStorage, DownloadTransport, PartialLayout, SourceMetadata,
+    TransferOutcome, TransferRequest, TransportError,
 };
 use crate::domain::download::DownloadId;
 
@@ -348,7 +348,7 @@ impl HttpTransport {
     ) -> Result<TransferOutcome, TransportError> {
         let destination = self
             .storage
-            .finalize(&request.destination)
+            .finalize(&request.destination, PartialLayout::Append)
             .map_err(transport_storage)?;
         Ok(TransferOutcome {
             downloaded,

@@ -39,7 +39,7 @@ mod tests {
     use super::*;
     use crate::application::commands::test_support::fixture;
     use crate::application::events::DomainEvent;
-    use crate::application::ports::DownloadStorage;
+    use crate::application::ports::{DownloadStorage, PartialLayout};
     use crate::domain::download::DownloadState;
     use std::path::Path;
 
@@ -83,7 +83,9 @@ mod tests {
     fn numbers_the_destination_when_the_file_exists() {
         let test = fixture();
         let destination = PathBuf::from("cat.png");
-        test.storage.finalize(&destination).expect("finalize");
+        test.storage
+            .finalize(&destination, PartialLayout::Append)
+            .expect("finalize");
 
         let command = QueueDownload::new("https://example.test/cat.png", destination);
 

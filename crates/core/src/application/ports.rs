@@ -178,10 +178,28 @@ impl RandomAccessWriter for Box<dyn RandomAccessWriter> {
     }
 }
 
+/// Partial-file layout a transfer writes.
+///
+/// The two layouts are stored in different files so one can never be read as
+/// the other: an appended file holds exactly the bytes received, while a
+/// preallocated file is already at its full size before any byte arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartialLayout {
+    /// One file grown by appending bytes in arrival order.
+    Append,
+    /// One preallocated file written at absolute offsets.
+    RandomAccess,
+}
+
 /// Partial-file management used by transfers.
 pub trait DownloadStorage: Send + Sync {
-    /// Returns the number of bytes already present in the partial file.
+    /// Returns the bytes appended to the append partial file.
+    ///
+    /// Returns zero when a random-access partial or a segment manifest exists:
+    /// the append layout does not own those files and must not resume them.
     fn existing_len(&self, destination: &Path) -> Result<u64, StorageError>;
+    /// Returns the allocated length of the random-access partial file.
+    fn random_access_len(&self, destination: &Path) -> Result<u64, StorageError>;
     /// Returns the path of the segment-progress manifest for a destination.
     fn progress_path(&self, destination: &Path) -> Result<PathBuf, StorageError>;
     /// Removes a stale partial file before a new transfer starts.
@@ -202,8 +220,8 @@ pub trait DownloadStorage: Send + Sync {
         destination: &Path,
         validator: Option<&str>,
     ) -> Result<(), StorageError>;
-    /// Publishes the partial file without replacing an existing file, returning the path used.
-    fn finalize(&self, destination: &Path) -> Result<PathBuf, StorageError>;
+    /// Publishes the partial file of `layout` without replacing an existing file.
+    fn finalize(&self, destination: &Path, layout: PartialLayout) -> Result<PathBuf, StorageError>;
     /// Deletes the partial file and any published destination.
     fn discard(&self, destination: &Path) -> Result<(), StorageError>;
     /// Returns a destination that is free on disk and not listed in `reserved`.
