@@ -7,6 +7,7 @@ pub mod download_repository;
 pub mod logger;
 pub mod parallel_transport;
 pub mod paths;
+mod progress_throttle;
 pub mod segment_progress;
 pub mod storage;
 pub mod system;

@@ -20,6 +20,7 @@ use crate::application::ports::{
     SourceMetadata, TransferOutcome, TransferRequest, TransportError,
 };
 use crate::domain::download::DownloadId;
+use crate::infrastructure::progress_throttle::{report_slice_progress, ProgressThrottle};
 use crate::infrastructure::segment_progress::{compute_sha256, SegmentProgress};
 
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
@@ -38,45 +39,6 @@ const MAX_BLOCKING_THREADS: usize = 32;
 /// Worker threads driving sockets. More would oversubscribe the CPU while the
 /// peer, not the CPU, is the limit of a download.
 const MAX_WORKER_THREADS: usize = 4;
-
-/// Limits how often transfer progress is reported.
-struct ProgressThrottle {
-    interval: Duration,
-    last: Option<Instant>,
-}
-
-impl ProgressThrottle {
-    fn new(interval: Duration) -> Self {
-        Self {
-            interval,
-            last: None,
-        }
-    }
-
-    fn ready(&mut self, now: Instant) -> bool {
-        let elapsed = self
-            .last
-            .map(|last| now.duration_since(last))
-            .unwrap_or(self.interval);
-        if elapsed < self.interval {
-            return false;
-        }
-        self.last = Some(now);
-        true
-    }
-}
-
-fn report_slice_progress(
-    throttle: &mut ProgressThrottle,
-    now: Instant,
-    offset: u64,
-    total: Option<u64>,
-    on_progress: &mut dyn FnMut(u64, Option<u64>),
-) {
-    if throttle.ready(now) {
-        on_progress(offset, total);
-    }
-}
 
 /// Detects an extension from the first chunk of a fresh response only.
 struct ExtensionSniffer {
@@ -368,6 +330,10 @@ impl ParallelHttpTransport {
         let mut live_downloaded = progress.total_downloaded();
         let mut failure: Option<TransportError> = None;
         let mut last_save = Instant::now();
+        // The UI sees at most one update per interval, exactly like the single
+        // stream. Segment tasks report every chunk, so this is where the burst
+        // is coalesced instead of making the egui loop repaint per chunk.
+        let mut progress_report = ProgressThrottle::new(PROGRESS_INTERVAL);
         let mut ticker = tokio::time::interval(POLL_INTERVAL);
         loop {
             // Observe user cancellation here and publish it for the segment tasks.
@@ -382,7 +348,13 @@ impl ParallelHttpTransport {
                 Some(Some(SegmentEvent::Progress(segment_index, downloaded))) => {
                     progress.update_segment(segment_index, downloaded);
                     live_downloaded = progress.total_downloaded();
-                    on_progress(live_downloaded, Some(total_size));
+                    report_slice_progress(
+                        &mut progress_report,
+                        Instant::now(),
+                        live_downloaded,
+                        Some(total_size),
+                        on_progress,
+                    );
                 }
                 Some(Some(SegmentEvent::Finished(segment_index, result))) => match result {
                     Ok((downloaded, validator)) => {
@@ -394,7 +366,13 @@ impl ParallelHttpTransport {
                             *done = true;
                         }
                         live_downloaded = progress.total_downloaded();
-                        on_progress(live_downloaded, Some(total_size));
+                        report_slice_progress(
+                            &mut progress_report,
+                            Instant::now(),
+                            live_downloaded,
+                            Some(total_size),
+                            on_progress,
+                        );
                     }
                     Err(e) => {
                         cancelled_flag.store(true, Ordering::SeqCst);
@@ -404,8 +382,14 @@ impl ParallelHttpTransport {
                 },
                 // The channel closed, so every task has ended.
                 Some(None) => break,
-                // Idle poll: report the bytes already on disk.
-                None => on_progress(live_downloaded, Some(total_size)),
+                // Idle poll: report the bytes already on disk, still throttled.
+                None => report_slice_progress(
+                    &mut progress_report,
+                    Instant::now(),
+                    live_downloaded,
+                    Some(total_size),
+                    on_progress,
+                ),
             }
 
             // Persist recent per-segment progress on a timer, never on channel
@@ -1742,6 +1726,35 @@ mod tests {
     }
 
     #[test]
+    fn parallel_progress_updates_are_coalesced() {
+        let body: Vec<u8> = (0..(2 * 1024 * 1024u32))
+            .map(|i| (i.wrapping_mul(2654435761) >> 16) as u8)
+            .collect();
+        let server = RangeServer::start(body.clone(), true, true);
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("coalesced.bin");
+        let transport = ParallelHttpTransport::new(Arc::new(FsStorage)).expect("transport");
+        let request = test_request(&server.url, &destination, 4);
+        let mut progress = Vec::new();
+
+        transport
+            .download(
+                &request,
+                &mut |offset, total| progress.push((offset, total)),
+                &|| false,
+            )
+            .expect("download");
+
+        // Four segments over a local server finish inside one interval, so the
+        // caller sees the first report and the final one, not one per chunk.
+        assert!(progress.len() <= 3, "{progress:?}");
+        assert_eq!(
+            progress.last(),
+            Some(&(body.len() as u64, Some(body.len() as u64)))
+        );
+    }
+
+    #[test]
     fn parallel_resume_skips_a_completed_segment() {
         let body: Vec<u8> = (0..(2 * 1024 * 1024u32))
             .map(|i| (i.wrapping_mul(2654435761) >> 16) as u8)
@@ -1887,23 +1900,25 @@ mod tests {
         let body: Vec<u8> = (0..(2 * 1024 * 1024u32))
             .map(|i| (i.wrapping_mul(2654435761) >> 16) as u8)
             .collect();
-        let server = RangeServer::start_slow(body.clone(), Duration::from_millis(2));
+        // Progress now reaches the caller once per second, so the cancel has to
+        // come from a watchdog. One 32 KiB chunk every 20 ms keeps the transfer
+        // running for about a second, well past the watchdog's delay.
+        let server = RangeServer::start_slow(body.clone(), Duration::from_millis(20));
         let directory = tempfile::tempdir().expect("tempdir");
         let destination = directory.path().join("cancelled.bin");
         let transport = ParallelHttpTransport::new(Arc::new(FsStorage)).expect("transport");
         let request = test_request(&server.url, &destination, 4);
         let cancelled = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancelled);
+        let watchdog = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            flag.store(true, Ordering::SeqCst);
+        });
 
-        let result = transport.download(
-            &request,
-            &mut |offset, _| {
-                if offset > 0 {
-                    flag.store(true, Ordering::SeqCst);
-                }
-            },
-            &|| cancelled.load(Ordering::SeqCst),
-        );
+        let result = transport.download(&request, &mut |_, _| {}, &|| {
+            cancelled.load(Ordering::SeqCst)
+        });
+        let _ = watchdog.join();
 
         assert!(matches!(result, Err(TransportError::Cancelled)));
         let saved =
