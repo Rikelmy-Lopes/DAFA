@@ -357,15 +357,21 @@ impl ParallelHttpTransport {
                     }
                 },
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    // Persist recent per-segment progress so a crash resumes
-                    // each part where it stopped.
-                    if last_save.elapsed() >= PROGRESS_INTERVAL {
-                        progress.save(&progress_path).ok();
-                        last_save = std::time::Instant::now();
-                    }
                     on_progress(live_downloaded, Some(total_size));
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+
+            // Persist recent per-segment progress on a timer, never on channel
+            // idleness. A busy transfer emits an event every chunk, so a check
+            // tied to the timeout arm would almost never run.
+            if last_save.elapsed() >= PROGRESS_INTERVAL {
+                if let Err(error) = save_progress(&progress, &progress_path) {
+                    cancelled_flag.store(true, Ordering::SeqCst);
+                    failure = Some(error);
+                    break;
+                }
+                last_save = std::time::Instant::now();
             }
         }
         // Wait for every worker before deciding the outcome. A worker that
@@ -375,9 +381,14 @@ impl ParallelHttpTransport {
         // Drain any queued events so a late result is not mistaken for progress.
         while rx.try_recv().is_ok() {}
 
+        // Save on every exit path: success, failure, cancellation or a dropped
+        // channel. Skipping it loses every in-memory counter on pause or crash.
+        let final_save = save_progress(&progress, &progress_path);
+
         if let Some(error) = failure {
             return Err(error);
         }
+        final_save?;
         workers?;
         if cancelled() {
             return Err(TransportError::Cancelled);
@@ -386,9 +397,6 @@ impl ParallelHttpTransport {
         // Every segment must report a result and reach its expected size before
         // the zero-filled preallocation is published as a finished file.
         verify_segments(&progress, &completed, &expected_segments)?;
-
-        // Final progress save
-        progress.save(&progress_path).ok();
 
         // Verify integrity
         if let Some(expected_hash) = &progress.expected_hash {
@@ -939,6 +947,11 @@ fn segment_len(start: u64, end: u64) -> u64 {
     end - start + 1
 }
 
+/// Persists the segment manifest, surfacing a failed write instead of ignoring it.
+fn save_progress(progress: &SegmentProgress, path: &Path) -> Result<(), TransportError> {
+    progress.save(path).map_err(TransportError::from)
+}
+
 /// Joins every worker so a panic cannot pass as a finished segment.
 fn join_workers(handles: Vec<std::thread::JoinHandle<()>>) -> Result<(), TransportError> {
     let mut panicked = false;
@@ -1456,6 +1469,49 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_a_parallel_download_saves_partial_progress() {
+        let body: Vec<u8> = (0..(2 * 1024 * 1024u32))
+            .map(|i| (i.wrapping_mul(2654435761) >> 16) as u8)
+            .collect();
+        let server = RangeServer::start_slow(body.clone(), Duration::from_millis(2));
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("cancelled.bin");
+        let transport = ParallelHttpTransport::new(Arc::new(FsStorage)).expect("transport");
+        let request = test_request(&server.url, &destination, 4);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancelled);
+
+        let result = transport.download(
+            &request,
+            &mut |offset, _| {
+                if offset > 0 {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            },
+            &|| cancelled.load(Ordering::SeqCst),
+        );
+
+        assert!(matches!(result, Err(TransportError::Cancelled)));
+        let saved =
+            SegmentProgress::load(&FsStorage::progress_path(&destination).expect("progress path"))
+                .expect("load")
+                .expect("manifest saved on the cancel path");
+        assert!(saved.total_downloaded() > 0);
+        assert!(saved.total_downloaded() < body.len() as u64);
+    }
+
+    #[test]
+    fn save_progress_reports_a_failed_write() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let blocked_parent = directory.path().join("blocked");
+        std::fs::write(&blocked_parent, b"not a directory").expect("write file");
+        let path = blocked_parent.join("progress.json");
+        let progress = SegmentProgress::new(100, 2);
+
+        assert!(save_progress(&progress, &path).is_err());
+    }
+
+    #[test]
     fn segment_request_rejects_a_full_body_response() {
         let body = vec![7_u8; 64];
         let server = RangeServer::start(body, false, true);
@@ -1537,12 +1593,32 @@ mod tests {
                 close_after,
                 false,
                 Arc::new(Mutex::new(Vec::new())),
+                None,
+            )
+        }
+
+        /// Serves the body slowly so a test can cancel while it is in flight.
+        fn start_slow(body: Vec<u8>, delay: Duration) -> Self {
+            Self::start_with_mode(
+                body,
+                true,
+                true,
+                false,
+                Arc::new(Mutex::new(Vec::new())),
+                Some(delay),
             )
         }
 
         /// Answers every range with a 206 that extends past the requested end.
         fn start_overlong(body: Vec<u8>) -> Self {
-            Self::start_with_mode(body, true, true, true, Arc::new(Mutex::new(Vec::new())))
+            Self::start_with_mode(
+                body,
+                true,
+                true,
+                true,
+                Arc::new(Mutex::new(Vec::new())),
+                None,
+            )
         }
 
         fn start_with_hits(
@@ -1551,7 +1627,7 @@ mod tests {
             close_after: bool,
             hits: Arc<Mutex<Vec<(u64, u64)>>>,
         ) -> Self {
-            Self::start_with_mode(body, honor_ranges, close_after, false, hits)
+            Self::start_with_mode(body, honor_ranges, close_after, false, hits, None)
         }
 
         fn start_with_mode(
@@ -1560,6 +1636,7 @@ mod tests {
             close_after: bool,
             overlong: bool,
             hits: Arc<Mutex<Vec<(u64, u64)>>>,
+            chunk_delay: Option<Duration>,
         ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
             let url = format!("http://{}/file.bin", listener.local_addr().expect("addr"));
@@ -1588,6 +1665,7 @@ mod tests {
                         close_after,
                         overlong,
                         &hits,
+                        chunk_delay,
                     );
                 }
             });
@@ -1620,6 +1698,7 @@ mod tests {
         close_after: bool,
         overlong: bool,
         hits: &Mutex<Vec<(u64, u64)>>,
+        chunk_delay: Option<Duration>,
     ) -> std::io::Result<()> {
         let mut reader = BufReader::new(stream.try_clone()?);
         let mut request_line = String::new();
@@ -1675,7 +1754,7 @@ mod tests {
                 );
                 stream.write_all(header.as_bytes())?;
                 if write_body {
-                    stream.write_all(slice)?;
+                    write_body_slowly(stream, slice, chunk_delay)?;
                 }
                 return stream.flush();
             }
@@ -1686,10 +1765,28 @@ mod tests {
         );
         stream.write_all(header.as_bytes())?;
         if write_body {
-            stream.write_all(body)?;
+            write_body_slowly(stream, body, chunk_delay)?;
         }
         let _ = close_after;
         stream.flush()
+    }
+
+    /// Writes the body, optionally pausing between chunks for cancellation tests.
+    fn write_body_slowly(
+        stream: &mut std::net::TcpStream,
+        body: &[u8],
+        delay: Option<Duration>,
+    ) -> std::io::Result<()> {
+        match delay {
+            Some(delay) => {
+                for chunk in body.chunks(32 * 1024) {
+                    stream.write_all(chunk)?;
+                    std::thread::sleep(delay);
+                }
+                Ok(())
+            }
+            None => stream.write_all(body),
+        }
     }
 
     #[test]
