@@ -444,6 +444,15 @@ impl DownloadStorage for MemoryStorage {
             .unwrap_or(&0))
     }
 
+    fn progress_path(&self, destination: &Path) -> Result<PathBuf, StorageError> {
+        let file_name = destination
+            .file_name()
+            .ok_or(StorageError::MissingFileName)?;
+        let mut name = file_name.to_os_string();
+        name.push(".segments.json");
+        Ok(destination.with_file_name(name))
+    }
+
     fn reset(&self, destination: &Path) -> Result<(), StorageError> {
         self.validators.lock().expect("lock").remove(destination);
         Ok(())

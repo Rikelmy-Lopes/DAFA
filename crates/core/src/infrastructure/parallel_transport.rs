@@ -236,13 +236,36 @@ impl ParallelHttpTransport {
             .map(|&(start, end)| segment_len(start, end))
             .collect();
 
-        // Load or create segment progress, discarding stale bookkeeping when the
-        // file size or part count changed between runs.
-        let mut progress = SegmentProgress::load(&request.destination)?
-            .filter(|stored| {
-                stored.total_size == total_size && stored.segments.len() == segment_count
-            })
-            .unwrap_or_else(|| SegmentProgress::new(total_size, segment_count));
+        // Load or create segment progress. A manifest that no longer describes the
+        // partial file on disk (missing, truncated or replaced) is dropped; resuming
+        // it would skip bytes that are not there and publish zeros.
+        let progress_path = self
+            .storage
+            .progress_path(&request.destination)
+            .map_err(|e| TransportError::Network(e.to_string()))?;
+        let partial_len = self
+            .storage
+            .existing_len(&request.destination)
+            .map_err(|e| TransportError::Network(e.to_string()))?;
+        // An unreadable manifest is as useless as a stale one: drop it instead of
+        // failing a download that can simply start from the beginning.
+        let stored = match SegmentProgress::load(&progress_path) {
+            Ok(stored) => stored,
+            Err(_) => {
+                SegmentProgress::remove(&progress_path)?;
+                None
+            }
+        };
+        let mut progress = match stored {
+            Some(stored) if stored.is_resumable(total_size, &expected_segments, partial_len) => {
+                stored
+            }
+            Some(_) => {
+                SegmentProgress::remove(&progress_path)?;
+                SegmentProgress::new(total_size, segment_count)
+            }
+            None => SegmentProgress::new(total_size, segment_count),
+        };
 
         // Set expected hash if available
         if let Some(hash) = &probe.expected_hash {
@@ -337,7 +360,7 @@ impl ParallelHttpTransport {
                     // Persist recent per-segment progress so a crash resumes
                     // each part where it stopped.
                     if last_save.elapsed() >= PROGRESS_INTERVAL {
-                        progress.save(&request.destination).ok();
+                        progress.save(&progress_path).ok();
                         last_save = std::time::Instant::now();
                     }
                     on_progress(live_downloaded, Some(total_size));
@@ -365,7 +388,7 @@ impl ParallelHttpTransport {
         verify_segments(&progress, &completed, &expected_segments)?;
 
         // Final progress save
-        progress.save(&request.destination).ok();
+        progress.save(&progress_path).ok();
 
         // Verify integrity
         if let Some(expected_hash) = &progress.expected_hash {
@@ -379,7 +402,6 @@ impl ParallelHttpTransport {
         on_progress(total_size, Some(total_size));
         // The parts are already in place in one file; publish it now so the
         // application sees a finished file at the destination.
-        SegmentProgress::remove(&request.destination).ok();
         self.publish_completed_file(
             &request,
             total_size,
@@ -574,7 +596,11 @@ impl ParallelHttpTransport {
     ) -> Result<TransferOutcome, TransportError> {
         // Single-stream mode never resumes from segment progress; clear it so a
         // later parallel attempt does not trust stale offsets.
-        SegmentProgress::remove(&request.destination).ok();
+        let progress_path = self
+            .storage
+            .progress_path(&request.destination)
+            .map_err(|e| TransportError::Network(e.to_string()))?;
+        SegmentProgress::remove(&progress_path).ok();
         let resume = self.resolve_resume(&request.destination)?;
         let response = self
             .build_resume_request(request, &resume)
@@ -1122,7 +1148,6 @@ impl DownloadTransport for ParallelHttpTransport {
                 // A server may limit or block multiple connections. Discard the
                 // partial parallel state and retry as a single stream.
                 let _ = self.storage.reset(&request.destination);
-                let _ = SegmentProgress::remove(&request.destination);
                 match self.download_single(request, &probe, on_progress, cancelled) {
                     Ok(outcome) => Ok(outcome),
                     Err(_) => Err(error),
@@ -1301,7 +1326,9 @@ mod tests {
         let mut progress = SegmentProgress::new(body.len() as u64, 4);
         progress.update_segment(0, first_segment);
         progress.set_validator(0, "\"v1\"".to_string());
-        progress.save(&destination).expect("save");
+        progress
+            .save(&FsStorage::progress_path(&destination).expect("progress path"))
+            .expect("save");
 
         let transport = ParallelHttpTransport::new(Arc::new(FsStorage)).expect("transport");
         let request = test_request(&server.url, &destination, 4);
@@ -1324,6 +1351,60 @@ mod tests {
             large_ranges.iter().all(|(start, _)| *start != 0),
             "segment 0 was requested again: {large_ranges:?}"
         );
+    }
+
+    #[test]
+    fn stale_progress_without_its_partial_file_is_not_resumed() {
+        let body: Vec<u8> = (0..(2 * 1024 * 1024u32))
+            .map(|i| (i.wrapping_mul(2654435761) >> 16) as u8)
+            .collect();
+        let server = RangeServer::start(body.clone(), true, true);
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("stale.bin");
+        let first_segment = (body.len() / 4) as u64;
+
+        // A cancelled run left the manifest behind after its partial file was
+        // discarded. The first segment was never written to a surviving file.
+        let mut progress = SegmentProgress::new(body.len() as u64, 4);
+        progress.update_segment(0, first_segment);
+        progress
+            .save(&FsStorage::progress_path(&destination).expect("progress path"))
+            .expect("save");
+        assert!(!FsStorage::partial_path(&destination)
+            .expect("partial path")
+            .exists());
+
+        let transport = ParallelHttpTransport::new(Arc::new(FsStorage)).expect("transport");
+        let request = test_request(&server.url, &destination, 4);
+
+        let outcome = transport
+            .download(&request, &mut |_, _| {}, &|| false)
+            .expect("download");
+
+        assert_eq!(outcome.downloaded, body.len() as u64);
+        assert_eq!(std::fs::read(&destination).expect("read"), body);
+    }
+
+    #[test]
+    fn corrupt_progress_manifest_does_not_block_a_download() {
+        let body: Vec<u8> = (0..(2 * 1024 * 1024u32))
+            .map(|i| (i.wrapping_mul(2654435761) >> 16) as u8)
+            .collect();
+        let server = RangeServer::start(body.clone(), true, true);
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("corrupt.bin");
+        let progress = FsStorage::progress_path(&destination).expect("progress path");
+        std::fs::write(&progress, b"not json").expect("write manifest");
+
+        let transport = ParallelHttpTransport::new(Arc::new(FsStorage)).expect("transport");
+        let request = test_request(&server.url, &destination, 4);
+
+        let outcome = transport
+            .download(&request, &mut |_, _| {}, &|| false)
+            .expect("download");
+
+        assert_eq!(outcome.downloaded, body.len() as u64);
+        assert_eq!(std::fs::read(&destination).expect("read"), body);
     }
 
     #[test]
@@ -1350,9 +1431,10 @@ mod tests {
         let mut progress = SegmentProgress::new(1000, 4);
         progress.update_segment(0, 250);
         progress.update_segment(1, 100);
-        progress.save(&destination).expect("save");
+        let path = FsStorage::progress_path(&destination).expect("progress path");
+        progress.save(&path).expect("save");
 
-        let loaded = SegmentProgress::load(&destination)
+        let loaded = SegmentProgress::load(&path)
             .expect("load")
             .expect("present");
 

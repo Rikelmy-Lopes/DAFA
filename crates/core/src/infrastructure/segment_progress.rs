@@ -2,11 +2,9 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::application::ports::StorageError;
-
-const PROGRESS_SUFFIX: &str = ".segments.json";
 
 /// Tracks download progress for each segment.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -36,20 +34,29 @@ impl SegmentProgress {
         }
     }
 
-    /// Returns the path for the segment progress file.
-    fn progress_path(destination: &Path) -> Result<PathBuf, StorageError> {
-        let file_name = destination
-            .file_name()
-            .ok_or(StorageError::MissingFileName)?;
-        let mut progress_name = file_name.to_os_string();
-        progress_name.push(PROGRESS_SUFFIX);
-        Ok(destination.with_file_name(progress_name))
+    /// Returns true when this progress still describes the partial file on disk.
+    ///
+    /// The manifest names the layout it expects, but it outlives the partial file
+    /// whenever cleanup is skipped. Trust it only when the recorded total size and
+    /// segment count match this run, no segment claims more than its share, and the
+    /// partial file is present at its full preallocated size.
+    pub fn is_resumable(&self, total_size: u64, segment_lengths: &[u64], partial_len: u64) -> bool {
+        if self.total_size != total_size
+            || partial_len != total_size
+            || self.segments.len() != segment_lengths.len()
+        {
+            return false;
+        }
+        segment_lengths.iter().enumerate().all(|(index, length)| {
+            self.segments
+                .get(&index)
+                .is_some_and(|downloaded| downloaded <= length)
+        })
     }
 
     /// Loads segment progress from disk.
-    pub fn load(destination: &Path) -> Result<Option<Self>, StorageError> {
-        let path = Self::progress_path(destination)?;
-        match fs::read_to_string(&path) {
+    pub fn load(path: &Path) -> Result<Option<Self>, StorageError> {
+        match fs::read_to_string(path) {
             Ok(content) => {
                 let progress: Self =
                     serde_json::from_str(&content).map_err(|e| StorageError::Io(e.to_string()))?;
@@ -61,20 +68,18 @@ impl SegmentProgress {
     }
 
     /// Saves segment progress to disk.
-    pub fn save(&self, destination: &Path) -> Result<(), StorageError> {
-        let path = Self::progress_path(destination)?;
+    pub fn save(&self, path: &Path) -> Result<(), StorageError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| StorageError::Io(e.to_string()))?;
         }
         let content =
             serde_json::to_string_pretty(self).map_err(|e| StorageError::Io(e.to_string()))?;
-        fs::write(&path, content).map_err(|e| StorageError::Io(e.to_string()))
+        fs::write(path, content).map_err(|e| StorageError::Io(e.to_string()))
     }
 
     /// Removes the segment progress file.
-    pub fn remove(destination: &Path) -> Result<(), StorageError> {
-        let path = Self::progress_path(destination)?;
-        match fs::remove_file(&path) {
+    pub fn remove(path: &Path) -> Result<(), StorageError> {
+        match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(StorageError::Io(e.to_string())),
@@ -141,12 +146,18 @@ fn compute_sha256_bytes(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::infrastructure::storage::FsStorage;
     use tempfile::tempdir;
+
+    fn progress_path(destination: &Path) -> std::path::PathBuf {
+        FsStorage::progress_path(destination).expect("progress path")
+    }
 
     #[test]
     fn segment_progress_round_trip() {
         let dir = tempdir().unwrap();
         let destination = dir.path().join("test.bin");
+        let path = progress_path(&destination);
 
         let mut progress = SegmentProgress::new(1000, 4);
         progress.update_segment(0, 250);
@@ -154,9 +165,9 @@ mod tests {
         progress.set_validator(0, "\"etag1\"".to_owned());
         progress.set_expected_hash("abc123".to_owned());
 
-        progress.save(&destination).unwrap();
+        progress.save(&path).unwrap();
 
-        let loaded = SegmentProgress::load(&destination).unwrap().unwrap();
+        let loaded = SegmentProgress::load(&path).unwrap().unwrap();
         assert_eq!(loaded.total_size, 1000);
         assert_eq!(loaded.segment_downloaded(0), 250);
         assert_eq!(loaded.segment_downloaded(1), 100);
@@ -169,12 +180,45 @@ mod tests {
     fn segment_progress_remove() {
         let dir = tempdir().unwrap();
         let destination = dir.path().join("test.bin");
+        let path = progress_path(&destination);
 
         let progress = SegmentProgress::new(1000, 4);
-        progress.save(&destination).unwrap();
-        SegmentProgress::remove(&destination).unwrap();
+        progress.save(&path).unwrap();
+        SegmentProgress::remove(&path).unwrap();
 
-        assert!(SegmentProgress::load(&destination).unwrap().is_none());
+        assert!(SegmentProgress::load(&path).unwrap().is_none());
+    }
+
+    #[test]
+    fn resumable_progress_matches_a_full_partial_file() {
+        let mut progress = SegmentProgress::new(1000, 4);
+        progress.update_segment(0, 250);
+
+        assert!(progress.is_resumable(1000, &[250, 250, 250, 250], 1000));
+    }
+
+    #[test]
+    fn progress_is_not_resumable_without_its_partial_file() {
+        let mut progress = SegmentProgress::new(1000, 4);
+        progress.update_segment(0, 250);
+
+        assert!(!progress.is_resumable(1000, &[250, 250, 250, 250], 0));
+    }
+
+    #[test]
+    fn progress_is_not_resumable_for_a_different_layout() {
+        let progress = SegmentProgress::new(1000, 4);
+
+        assert!(!progress.is_resumable(2000, &[500, 500, 500, 500], 1000));
+        assert!(!progress.is_resumable(1000, &[500, 500], 1000));
+    }
+
+    #[test]
+    fn progress_is_not_resumable_when_a_segment_overclaims_its_bytes() {
+        let mut progress = SegmentProgress::new(1000, 4);
+        progress.update_segment(0, 251);
+
+        assert!(!progress.is_resumable(1000, &[250, 250, 250, 250], 1000));
     }
 
     #[test]

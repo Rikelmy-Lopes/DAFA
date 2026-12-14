@@ -8,6 +8,7 @@ use crate::application::ports::{DownloadStorage, PartialWriter, RandomAccessWrit
 
 const PARTIAL_SUFFIX: &str = ".part";
 const VALIDATOR_SUFFIX: &str = ".validator";
+const PROGRESS_SUFFIX: &str = ".segments.json";
 
 /// Open append handle for one partial file.
 struct FsPartialWriter {
@@ -57,21 +58,25 @@ pub struct FsStorage;
 impl FsStorage {
     /// Returns the partial path used for a destination.
     pub fn partial_path(destination: &Path) -> Result<PathBuf, StorageError> {
-        let file_name = destination
-            .file_name()
-            .ok_or(StorageError::MissingFileName)?;
-        let mut partial_name = file_name.to_os_string();
-        partial_name.push(PARTIAL_SUFFIX);
-        Ok(destination.with_file_name(partial_name))
+        Self::sidecar_path(destination, PARTIAL_SUFFIX)
     }
 
     /// Returns the sidecar path that stores the resume validator.
     fn validator_path(destination: &Path) -> Result<PathBuf, StorageError> {
-        let partial = Self::partial_path(destination)?;
-        let file_name = partial.file_name().ok_or(StorageError::MissingFileName)?;
-        let mut validator_name = file_name.to_os_string();
-        validator_name.push(VALIDATOR_SUFFIX);
-        Ok(partial.with_file_name(validator_name))
+        Self::sidecar_path(&Self::partial_path(destination)?, VALIDATOR_SUFFIX)
+    }
+
+    /// Returns the sidecar path that stores segment progress.
+    pub fn progress_path(destination: &Path) -> Result<PathBuf, StorageError> {
+        Self::sidecar_path(destination, PROGRESS_SUFFIX)
+    }
+
+    /// Appends a suffix to the last path segment of `base`.
+    fn sidecar_path(base: &Path, suffix: &str) -> Result<PathBuf, StorageError> {
+        let file_name = base.file_name().ok_or(StorageError::MissingFileName)?;
+        let mut name = file_name.to_os_string();
+        name.push(suffix);
+        Ok(base.with_file_name(name))
     }
 
     fn remove_file(path: &Path) -> Result<(), StorageError> {
@@ -80,6 +85,18 @@ impl FsStorage {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(StorageError::Io(error.to_string())),
         }
+    }
+
+    /// Removes the partial file and every sidecar that describes it.
+    fn remove_sidecars(destination: &Path) -> Result<(), StorageError> {
+        for path in [
+            Self::partial_path(destination)?,
+            Self::validator_path(destination)?,
+            Self::progress_path(destination)?,
+        ] {
+            Self::remove_file(&path)?;
+        }
+        Ok(())
     }
 }
 
@@ -93,9 +110,12 @@ impl DownloadStorage for FsStorage {
         }
     }
 
+    fn progress_path(&self, destination: &Path) -> Result<PathBuf, StorageError> {
+        Self::progress_path(destination)
+    }
+
     fn reset(&self, destination: &Path) -> Result<(), StorageError> {
-        Self::remove_file(&Self::partial_path(destination)?)?;
-        Self::remove_file(&Self::validator_path(destination)?)
+        Self::remove_sidecars(destination)
     }
 
     fn open_writer(&self, destination: &Path) -> Result<Box<dyn PartialWriter>, StorageError> {
@@ -177,6 +197,7 @@ impl DownloadStorage for FsStorage {
             fs::create_dir_all(parent).map_err(|error| StorageError::Io(error.to_string()))?;
         }
         Self::remove_file(&Self::validator_path(destination)?)?;
+        Self::remove_file(&Self::progress_path(destination)?)?;
         // A file created after the queue check must survive: publish beside it
         // under the next free name instead of replacing it.
         let target =
@@ -186,14 +207,8 @@ impl DownloadStorage for FsStorage {
     }
 
     fn discard(&self, destination: &Path) -> Result<(), StorageError> {
-        for path in [
-            Self::partial_path(destination)?,
-            Self::validator_path(destination)?,
-            destination.to_path_buf(),
-        ] {
-            Self::remove_file(&path)?;
-        }
-        Ok(())
+        Self::remove_sidecars(destination)?;
+        Self::remove_file(destination)
     }
 
     fn rename(&self, from: &Path, to: &Path) -> Result<PathBuf, StorageError> {
@@ -221,6 +236,7 @@ impl DownloadStorage for FsStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::infrastructure::segment_progress::SegmentProgress;
 
     fn append(storage: &FsStorage, destination: &Path, bytes: &[u8]) {
         let mut writer = storage.open_writer(destination).expect("open writer");
@@ -337,6 +353,53 @@ mod tests {
         storage.discard(&destination).expect("discard");
 
         assert_eq!(storage.resume_validator(&destination).expect("read"), None);
+    }
+
+    #[test]
+    fn discard_removes_the_segment_progress() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("file.bin");
+        let storage = FsStorage;
+        let progress = FsStorage::progress_path(&destination).expect("progress path");
+        SegmentProgress::new(1000, 4)
+            .save(&progress)
+            .expect("save progress");
+        append(&storage, &destination, b"data");
+
+        storage.discard(&destination).expect("discard");
+
+        assert!(!progress.exists());
+    }
+
+    #[test]
+    fn reset_removes_the_segment_progress() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("file.bin");
+        let storage = FsStorage;
+        let progress = FsStorage::progress_path(&destination).expect("progress path");
+        SegmentProgress::new(1000, 4)
+            .save(&progress)
+            .expect("save progress");
+
+        storage.reset(&destination).expect("reset");
+
+        assert!(!progress.exists());
+    }
+
+    #[test]
+    fn finalize_removes_the_segment_progress() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("file.bin");
+        let storage = FsStorage;
+        let progress = FsStorage::progress_path(&destination).expect("progress path");
+        SegmentProgress::new(1000, 4)
+            .save(&progress)
+            .expect("save progress");
+        append(&storage, &destination, b"data");
+
+        storage.finalize(&destination).expect("finalize");
+
+        assert!(!progress.exists());
     }
 
     #[test]

@@ -102,7 +102,7 @@ Domain events include `DownloadQueued`, `DownloadStarted`, `DownloadProgress`, `
 | Port | Adapter | Responsibility |
 |------|---------|----------------|
 | `DownloadTransport` | HTTP transport adapter | Range requests, segment transfers, resume, cancellation and progress |
-| `DownloadStorage` | Filesystem adapter | Temporary files, byte writes, resume offsets, resume validators, atomic publication and deletion |
+| `DownloadStorage` | Filesystem adapter | Temporary files and their sidecars, byte writes, resume offsets, resume validators, segment-progress manifests, atomic publication and deletion |
 | `ConfigRepository` | JSON config adapter | Load, validate, migrate and atomically save configuration |
 | `DownloadRepository` | JSON download adapter | Load and atomically save the download list, kept apart from the configuration |
 | `Logger` | Logging adapter | Structured logs, rotation and redaction |
@@ -143,6 +143,8 @@ The config adapter owns defaults, validation and migration. A missing file is cr
 The transport may reduce `segment_count` when the server does not support ranges. Effective concurrency is the smaller of the configured download limit and available segment workers.
 
 A resume stores the server's strong `ETag`, or `Last-Modified` when no strong ETag exists, in a sidecar beside the `.part` file. The next request sends it as `If-Range`, verifies that a partial response starts at the saved offset and rejects a changed validator. A `416` response whose `Content-Range` total equals the partial length means the file is already complete, so the transport publishes it instead of deleting it.
+
+A parallel transfer keeps its per-segment progress in a `.segments.json` manifest beside the `.part` file. Storage owns that sidecar: reset, discard and publication delete it with the rest of the partial state. The transport resumes a manifest only when the `.part` file still exists at the recorded total size and every segment fits the current layout; otherwise it drops the manifest and starts from zero.
 
 The global speed cap is a shared token bucket, not a per-transfer throttle. Every active transfer registers with the bandwidth coordinator and receives an equal share of the configured cap; the share is recomputed whenever a transfer starts, pauses, finishes or is cancelled, so a freed slot immediately raises the remaining downloads' shares. Queued and paused transfers hold no share. The settings slider previews the new cap on running transfers and persists it only when the user saves.
 

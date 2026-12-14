@@ -182,6 +182,8 @@ impl RandomAccessWriter for Box<dyn RandomAccessWriter> {
 pub trait DownloadStorage: Send + Sync {
     /// Returns the number of bytes already present in the partial file.
     fn existing_len(&self, destination: &Path) -> Result<u64, StorageError>;
+    /// Returns the path of the segment-progress manifest for a destination.
+    fn progress_path(&self, destination: &Path) -> Result<PathBuf, StorageError>;
     /// Removes a stale partial file before a new transfer starts.
     fn reset(&self, destination: &Path) -> Result<(), StorageError>;
     /// Opens the partial file for appending, creating it when missing.
