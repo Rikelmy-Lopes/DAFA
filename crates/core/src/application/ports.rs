@@ -27,6 +27,9 @@ pub enum TransportError {
     /// The request was cancelled by the application.
     #[error("transfer cancelled")]
     Cancelled,
+    /// The server refused the transfer as too frequent and kept asking for a wait.
+    #[error("server is rate limiting downloads; try again later")]
+    RateLimited,
 }
 
 impl From<StorageError> for TransportError {

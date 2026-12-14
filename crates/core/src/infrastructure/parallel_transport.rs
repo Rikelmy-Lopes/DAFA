@@ -1,15 +1,19 @@
 //! Parallel HTTP transport with segmented downloads, fallback and resume.
+//!
+//! The adapter is async inside and synchronous at its port boundary: every call
+//! enters the owned runtime once, so no other layer has to know about futures.
 
-use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use reqwest::blocking::Client;
 use reqwest::header::{
     ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE,
 };
-use reqwest::StatusCode;
+use reqwest::{Client, StatusCode};
+use tokio::runtime::Runtime;
+use tokio::task::JoinSet;
 
 use crate::application::ports::{
     BandwidthLimiter, DownloadStorage, DownloadTransport, PartialLayout, RandomAccessWriter,
@@ -18,10 +22,22 @@ use crate::application::ports::{
 use crate::domain::download::DownloadId;
 use crate::infrastructure::segment_progress::{compute_sha256, SegmentProgress};
 
-const CHUNK_SIZE: usize = 256 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_RETRIES: usize = 3;
+/// A rate limit gets a longer budget than a plain refusal: hosts ask for a
+/// slower pace for longer than they take to recover from one bad request.
+const MAX_RATE_LIMIT_RETRIES: usize = 6;
 const RETRY_DELAY: Duration = Duration::from_secs(2);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+/// Statuses that ask for a slower pace rather than a different strategy.
+const RETRYABLE_STATUSES: [u16; 2] = [408, 429];
+/// Upper bound on threads parked in the bandwidth limiter. A queued acquire
+/// resumes as soon as one of these frees, so the cap only delays slices.
+const MAX_BLOCKING_THREADS: usize = 32;
+/// Worker threads driving sockets. More would oversubscribe the CPU while the
+/// peer, not the CPU, is the limit of a download.
+const MAX_WORKER_THREADS: usize = 4;
 
 /// Limits how often transfer progress is reported.
 struct ProgressThrottle {
@@ -92,7 +108,7 @@ impl ExtensionSniffer {
     }
 }
 
-/// Message sent from a segment worker to the coordinating thread.
+/// Message sent from a segment task to the coordinating future.
 enum SegmentEvent {
     /// Bytes written for one segment so far.
     Progress(usize, u64),
@@ -117,6 +133,7 @@ struct ProbeResult {
 
 /// HTTP adapter with parallel segmented download support.
 pub struct ParallelHttpTransport {
+    runtime: Runtime,
     client: Client,
     storage: Arc<dyn DownloadStorage>,
 }
@@ -124,21 +141,43 @@ pub struct ParallelHttpTransport {
 impl ParallelHttpTransport {
     /// Creates the adapter with the storage used for partial files.
     pub fn new(storage: Arc<dyn DownloadStorage>) -> Result<Self, TransportError> {
-        let client = Client::builder()
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(worker_count())
+            .max_blocking_threads(MAX_BLOCKING_THREADS)
+            .thread_name("dafa-http")
+            .enable_all()
             .build()
-            .map_err(|e| TransportError::Network(e.to_string()))?;
-        Ok(Self { client, storage })
+            .map_err(|error| TransportError::Network(error.to_string()))?;
+        // Build the client inside the runtime so it never has to guess where it
+        // runs; every request after this point is driven by `runtime.block_on`.
+        let client = {
+            let _entered = runtime.enter();
+            Client::builder()
+                .build()
+                .map_err(|error| TransportError::Network(error.to_string()))?
+        };
+        Ok(Self {
+            runtime,
+            client,
+            storage,
+        })
     }
 
     /// Probes the server to check range support and get file metadata.
-    fn probe(&self, url: &str) -> Result<ProbeResult, TransportError> {
+    async fn probe(&self, url: &str) -> Result<ProbeResult, TransportError> {
         // First try a ranged GET to get accurate size and check range support
         let ranged = self
             .client
             .get(url)
             .header(RANGE, "bytes=0-0")
             .send()
-            .map_err(|e| TransportError::Network(e.without_url().to_string()))?;
+            .await
+            .map_err(|error| {
+                TransportError::Network(format!(
+                    "the range probe failed: {}",
+                    describe_request_failure(&error)
+                ))
+            })?;
 
         let ranged_metadata = metadata_from_headers(ranged.headers());
         let status = ranged.status();
@@ -162,11 +201,12 @@ impl ParallelHttpTransport {
 
         if status.is_success() {
             // Server returned 200 OK for a range request - treat as no range support
-            let head = self
-                .client
-                .head(url)
-                .send()
-                .map_err(|e| TransportError::Network(e.without_url().to_string()))?;
+            let head = self.client.head(url).send().await.map_err(|error| {
+                TransportError::Network(format!(
+                    "the metadata probe failed: {}",
+                    describe_request_failure(&error)
+                ))
+            })?;
             let head_metadata = metadata_from_headers(head.headers());
             let size = head
                 .headers()
@@ -189,11 +229,12 @@ impl ParallelHttpTransport {
                 | StatusCode::NOT_IMPLEMENTED
         ) {
             // Fall back to HEAD
-            let head = self
-                .client
-                .head(url)
-                .send()
-                .map_err(|e| TransportError::Network(e.without_url().to_string()))?;
+            let head = self.client.head(url).send().await.map_err(|error| {
+                TransportError::Network(format!(
+                    "the metadata probe failed: {}",
+                    describe_request_failure(&error)
+                ))
+            })?;
             let head_metadata = metadata_from_headers(head.headers());
             let size = head
                 .headers()
@@ -219,7 +260,7 @@ impl ParallelHttpTransport {
     }
 
     /// Downloads using parallel segments.
-    fn download_parallel(
+    async fn download_parallel(
         &self,
         request: &TransferRequest,
         probe: &ProbeResult,
@@ -279,31 +320,28 @@ impl ParallelHttpTransport {
             .preallocate(&request.destination, total_size)?
             .finish()?;
 
-        // Use AtomicBool for thread-safe cancellation. The closure itself is not
-        // `Send`, so the main thread observes it and publishes the flag.
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::mpsc;
-        use std::sync::Arc;
-        use std::thread;
-
+        // Cancellation reaches the segment tasks as a flag: the caller's closure
+        // is not `Send`, so the coordinator observes it and publishes the flag.
         let cancelled_flag = Arc::new(AtomicBool::new(false));
+        let gate = RetryGate::shared();
         let request = Arc::new(request.clone());
         let client = self.client.clone();
-        let (tx, rx) = mpsc::channel();
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
 
-        let mut handles = Vec::with_capacity(segment_count);
+        let mut tasks: JoinSet<()> = JoinSet::new();
         for (segment_index, (segment_start, segment_end)) in ranges.into_iter().enumerate() {
             let request = request.clone();
             let client = client.clone();
             let cancelled_flag = cancelled_flag.clone();
-            let events = tx.clone();
+            let gate = Arc::clone(&gate);
+            let events = events.clone();
             let storage = self.storage.clone();
             let destination = request.destination.clone();
             let initial_downloaded = progress.segment_downloaded(segment_index);
             let validator = progress.get_validator(segment_index).cloned();
 
-            handles.push(thread::spawn(move || {
-                let result = Self::download_segment_static(
+            tasks.spawn(async move {
+                let result = Self::download_segment(
                     &client,
                     &request,
                     &storage,
@@ -314,31 +352,39 @@ impl ParallelHttpTransport {
                     initial_downloaded,
                     validator,
                     cancelled_flag,
+                    &gate,
                     &events,
-                );
+                )
+                .await;
                 let _ = events.send(SegmentEvent::Finished(segment_index, result));
-            }));
+            });
         }
 
-        drop(tx); // Close sender so rx knows when all done
+        // Close the last sender so an exhausted channel means every task ended.
+        drop(events);
 
         let mut completed = vec![false; segment_count];
 
         let mut live_downloaded = progress.total_downloaded();
         let mut failure: Option<TransportError> = None;
-        let mut last_save = std::time::Instant::now();
+        let mut last_save = Instant::now();
+        let mut ticker = tokio::time::interval(POLL_INTERVAL);
         loop {
-            // Observe user cancellation here and publish it for the segment threads.
+            // Observe user cancellation here and publish it for the segment tasks.
             if cancelled() {
                 cancelled_flag.store(true, Ordering::SeqCst);
             }
-            match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(SegmentEvent::Progress(segment_index, downloaded)) => {
+            let event = tokio::select! {
+                event = received.recv() => Some(event),
+                _ = ticker.tick() => None,
+            };
+            match event {
+                Some(Some(SegmentEvent::Progress(segment_index, downloaded))) => {
                     progress.update_segment(segment_index, downloaded);
                     live_downloaded = progress.total_downloaded();
                     on_progress(live_downloaded, Some(total_size));
                 }
-                Ok(SegmentEvent::Finished(segment_index, result)) => match result {
+                Some(Some(SegmentEvent::Finished(segment_index, result))) => match result {
                     Ok((downloaded, validator)) => {
                         progress.update_segment(segment_index, downloaded);
                         if let Some(validator) = validator {
@@ -356,30 +402,30 @@ impl ParallelHttpTransport {
                         break;
                     }
                 },
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    on_progress(live_downloaded, Some(total_size));
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                // The channel closed, so every task has ended.
+                Some(None) => break,
+                // Idle poll: report the bytes already on disk.
+                None => on_progress(live_downloaded, Some(total_size)),
             }
 
             // Persist recent per-segment progress on a timer, never on channel
             // idleness. A busy transfer emits an event every chunk, so a check
-            // tied to the timeout arm would almost never run.
+            // tied to the timer arm would almost never run.
             if last_save.elapsed() >= PROGRESS_INTERVAL {
                 if let Err(error) = save_progress(&progress, &progress_path) {
                     cancelled_flag.store(true, Ordering::SeqCst);
                     failure = Some(error);
                     break;
                 }
-                last_save = std::time::Instant::now();
+                last_save = Instant::now();
             }
         }
-        // Wait for every worker before deciding the outcome. A worker that
-        // panics drops its sender without reporting a result, so a closed
-        // channel alone must never be read as a completed transfer.
-        let workers = join_workers(handles);
+        // Stop every segment task before deciding the outcome. Each one writes
+        // inline, so an aborted task can never land bytes after this returns,
+        // which the single-stream fallback counts on when it resets the file.
+        let workers = stop_segment_tasks(&mut tasks).await;
         // Drain any queued events so a late result is not mistaken for progress.
-        while rx.try_recv().is_ok() {}
+        while received.try_recv().is_ok() {}
 
         // Save on every exit path: success, failure, cancellation or a dropped
         // channel. Skipping it loses every in-memory counter on pause or crash.
@@ -420,8 +466,12 @@ impl ParallelHttpTransport {
     }
 
     /// Downloads one segment into its own slice of the preallocated file.
+    ///
+    /// Writes stay inline instead of going through `spawn_blocking`: a future is
+    /// only dropped at an await point, so aborting the task can never leave half
+    /// a chunk written after the caller was told the transfer stopped.
     #[allow(clippy::too_many_arguments)]
-    fn download_segment_static(
+    async fn download_segment(
         client: &Client,
         request: &TransferRequest,
         storage: &Arc<dyn DownloadStorage>,
@@ -431,8 +481,9 @@ impl ParallelHttpTransport {
         segment_end: u64,
         initial_downloaded: u64,
         initial_validator: Option<String>,
-        cancelled: Arc<std::sync::atomic::AtomicBool>,
-        events: &std::sync::mpsc::Sender<SegmentEvent>,
+        cancelled: Arc<AtomicBool>,
+        gate: &Arc<RetryGate>,
+        events: &tokio::sync::mpsc::UnboundedSender<SegmentEvent>,
     ) -> Result<(u64, Option<String>), TransportError> {
         let segment_size = segment_len(segment_start, segment_end);
         if segment_size == 0 {
@@ -448,11 +499,20 @@ impl ParallelHttpTransport {
         // Each segment owns its own handle, so segments write at the same time.
         let mut writer = storage
             .preallocate(destination, segment_end + 1)
-            .map_err(|e| TransportError::Network(e.to_string()))?;
+            .map_err(|error| {
+                TransportError::Network(format!(
+                    "the partial file could not be opened for segment {segment_index}: {error}"
+                ))
+            })?;
 
         let mut retries = 0;
         loop {
-            if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+            if cancelled.load(Ordering::SeqCst) {
+                let _ = writer.finish();
+                return Err(TransportError::Cancelled);
+            }
+            // Another segment may have earned this transfer a cooldown.
+            if !gate.wait(&cancelled).await {
                 let _ = writer.finish();
                 return Err(TransportError::Cancelled);
             }
@@ -465,9 +525,33 @@ impl ParallelHttpTransport {
                 builder = builder.header(IF_RANGE, current.as_str());
             }
 
-            let mut response = builder
-                .send()
-                .map_err(|e| TransportError::Network(e.without_url().to_string()))?;
+            let mut response = match builder.send().await {
+                Ok(response) => response,
+                Err(error) => {
+                    let detail = describe_request_failure(&error);
+                    let attempt = retries + 1;
+                    if is_retryable_request_error(&error) && retries < MAX_RETRIES {
+                        let wait = retry_delay(attempt);
+                        tracing::warn!(
+                            download_id = request.download_id.as_str(),
+                            segment = segment_index,
+                            attempt,
+                            range = %range_header,
+                            wait_ms = wait.as_millis() as u64,
+                            error = %detail,
+                            "retrying a segment after a transport failure"
+                        );
+                        retries += 1;
+                        tokio::time::sleep(wait).await;
+                        continue;
+                    }
+                    let _ = writer.finish();
+                    return Err(TransportError::Network(format!(
+                        "{} could not send its request on attempt {attempt}: {detail}",
+                        describe_segment(segment_index, &range_header, downloaded, segment_size)
+                    )));
+                }
+            };
             let status = response.status();
 
             if status == StatusCode::RANGE_NOT_SATISFIABLE {
@@ -475,16 +559,64 @@ impl ParallelHttpTransport {
                     let _ = writer.finish();
                     return Ok((downloaded, validator));
                 }
+                tracing::warn!(
+                    download_id = request.download_id.as_str(),
+                    segment = segment_index,
+                    range = %range_header,
+                    downloaded,
+                    segment_size,
+                    "a segment was rejected as out of range"
+                );
                 let _ = writer.finish();
                 return Err(TransportError::HttpStatus(status.as_u16()));
             }
 
+            // A rate limit is about pace, not about this segment. Waiting here and
+            // holding the other segments back is what lets the transfer finish;
+            // resetting to one stream would just send the same burst again.
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                let wait =
+                    retry_after(response.headers()).unwrap_or_else(|| retry_delay(retries + 1));
+                tracing::warn!(
+                    download_id = request.download_id.as_str(),
+                    segment = segment_index,
+                    attempt = retries + 1,
+                    range = %range_header,
+                    wait_ms = wait.as_millis() as u64,
+                    "the server is rate limiting; pausing every segment"
+                );
+                if retries >= MAX_RATE_LIMIT_RETRIES {
+                    let _ = writer.finish();
+                    return Err(TransportError::RateLimited);
+                }
+                retries += 1;
+                gate.back_off(wait);
+                continue;
+            }
+
             if !status.is_success() {
                 if retries < MAX_RETRIES {
+                    let wait = retry_delay(retries + 1);
+                    tracing::warn!(
+                        download_id = request.download_id.as_str(),
+                        segment = segment_index,
+                        attempt = retries + 1,
+                        range = %range_header,
+                        status = status.as_u16(),
+                        wait_ms = wait.as_millis() as u64,
+                        "retrying a segment the server refused"
+                    );
                     retries += 1;
-                    std::thread::sleep(RETRY_DELAY);
+                    tokio::time::sleep(wait).await;
                     continue;
                 }
+                tracing::warn!(
+                    download_id = request.download_id.as_str(),
+                    segment = segment_index,
+                    range = %range_header,
+                    status = status.as_u16(),
+                    "a segment was refused for good"
+                );
                 let _ = writer.finish();
                 return Err(TransportError::HttpStatus(status.as_u16()));
             }
@@ -516,41 +648,55 @@ impl ParallelHttpTransport {
                 validator = Some(current);
             }
 
-            let mut buffer = vec![0u8; CHUNK_SIZE];
             request.bandwidth.begin(&request.download_id);
             let _bandwidth =
                 BandwidthGuard::new(request.bandwidth.clone(), request.download_id.clone());
 
-            // Absolute file position of the next byte of this response. The
-            // response may arrive in several reads, so the position must carry
-            // across reads, not restart at zero for every chunk.
+            // Absolute file position of the next byte of this response. The body
+            // may arrive in several reads, so the position must carry across
+            // reads, not restart at zero for every chunk.
             let mut position = range_start;
             loop {
-                if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+                if cancelled.load(Ordering::SeqCst) {
                     let _ = writer.finish();
                     return Err(TransportError::Cancelled);
                 }
 
-                let limit = segment_read_limit(position, segment_end, buffer.len());
-                let read = response
-                    .read(&mut buffer[..limit])
-                    .map_err(|e| TransportError::Network(e.to_string()))?;
-
-                if read == 0 {
+                let Some(chunk) = response.chunk().await.map_err(|error| {
+                    TransportError::Network(format!(
+                        "{} failed while receiving: {}",
+                        describe_segment(
+                            segment_index,
+                            &format!("bytes={position}-{segment_end}"),
+                            downloaded,
+                            segment_size
+                        ),
+                        describe_request_failure(&error)
+                    ))
+                })?
+                else {
+                    break;
+                };
+                // A body may overrun the range asked for; never write past it.
+                let limit = segment_read_limit(position, segment_end, chunk.len());
+                let available = &chunk[..limit];
+                if available.is_empty() {
                     break;
                 }
 
                 let mut consumed = 0;
-                while consumed < read {
+                while consumed < available.len() {
                     let slice = transfer_slice(
                         request.bandwidth.share(&request.download_id),
-                        read - consumed,
+                        available.len() - consumed,
                     );
-                    if !request
-                        .bandwidth
-                        .acquire(&request.download_id, slice as u64, &|| {
-                            cancelled.load(std::sync::atomic::Ordering::SeqCst)
-                        })
+                    if !acquire_bandwidth(
+                        request.bandwidth.clone(),
+                        request.download_id.clone(),
+                        slice as u64,
+                        cancelled.clone(),
+                    )
+                    .await?
                     {
                         let _ = writer.finish();
                         return Err(TransportError::Cancelled);
@@ -559,14 +705,25 @@ impl ParallelHttpTransport {
                     writer
                         .write_at(
                             position + consumed as u64,
-                            &buffer[consumed..consumed + slice],
+                            &available[consumed..consumed + slice],
                         )
-                        .map_err(|e| TransportError::Network(e.to_string()))?;
+                        .map_err(|error| {
+                            TransportError::Network(format!(
+                                "{} could not be written to disk at byte {}: {error}",
+                                describe_segment(
+                                    segment_index,
+                                    &range_header,
+                                    downloaded,
+                                    segment_size
+                                ),
+                                position + consumed as u64
+                            ))
+                        })?;
 
                     consumed += slice;
                 }
-                position += read as u64;
-                downloaded += read as u64;
+                position += available.len() as u64;
+                downloaded += available.len() as u64;
 
                 // Publish the in-place byte count so the caller persists the
                 // part it has written so far.
@@ -578,13 +735,26 @@ impl ParallelHttpTransport {
             }
 
             if retries < MAX_RETRIES {
+                tracing::warn!(
+                    download_id = request.download_id.as_str(),
+                    segment = segment_index,
+                    attempt = retries + 1,
+                    range = %range_header,
+                    downloaded,
+                    segment_size,
+                    "retrying a segment that ended early"
+                );
                 retries += 1;
-                std::thread::sleep(RETRY_DELAY);
+                tokio::time::sleep(RETRY_DELAY).await;
                 continue;
             }
 
             let _ = writer.finish();
-            return Err(TransportError::Network("incomplete segment".to_owned()));
+            return Err(TransportError::Network(format!(
+                "{} stayed incomplete after {} attempts: {downloaded} of {segment_size} bytes",
+                describe_segment(segment_index, &range_header, downloaded, segment_size),
+                retries + 1
+            )));
         }
 
         writer
@@ -594,7 +764,7 @@ impl ParallelHttpTransport {
     }
 
     /// Fallback single-stream download (similar to HttpTransport).
-    fn download_single(
+    async fn download_single(
         &self,
         request: &TransferRequest,
         _probe: &ProbeResult,
@@ -615,7 +785,13 @@ impl ParallelHttpTransport {
         let response = self
             .build_resume_request(request, &resume)
             .send()
-            .map_err(|e| TransportError::Network(e.without_url().to_string()))?;
+            .await
+            .map_err(|error| {
+                TransportError::Network(format!(
+                    "the request failed: {}",
+                    describe_request_failure(&error)
+                ))
+            })?;
 
         let validated = match self.validate_response(request, response, &resume)? {
             Validated::Complete(outcome) => return Ok(outcome),
@@ -624,6 +800,7 @@ impl ParallelHttpTransport {
 
         self.persist_response_validator(&request.destination, validated.validator.as_deref())?;
         self.stream_body(request, validated, on_progress, cancelled)
+            .await
     }
 
     /// Resolves the resume state from the partial file.
@@ -650,7 +827,7 @@ impl ParallelHttpTransport {
         &self,
         request: &TransferRequest,
         resume: &Resume,
-    ) -> reqwest::blocking::RequestBuilder {
+    ) -> reqwest::RequestBuilder {
         let mut builder = self.client.get(&request.url);
         if resume.existing > 0 {
             builder = builder.header(RANGE, format!("bytes={}-", resume.existing));
@@ -665,7 +842,7 @@ impl ParallelHttpTransport {
     fn validate_response(
         &self,
         request: &TransferRequest,
-        response: reqwest::blocking::Response,
+        response: reqwest::Response,
         resume: &Resume,
     ) -> Result<Validated, TransportError> {
         let status = response.status();
@@ -773,7 +950,7 @@ impl ParallelHttpTransport {
     }
 
     /// Streams the body into the partial file.
-    fn stream_body(
+    async fn stream_body(
         &self,
         request: &TransferRequest,
         validated: ValidatedResponse,
@@ -790,7 +967,6 @@ impl ParallelHttpTransport {
         } = validated;
         let mut offset = start;
         let mut sniffer = ExtensionSniffer::new(header_extension, offset);
-        let mut buffer = vec![0u8; CHUNK_SIZE];
         let mut writer = self
             .storage
             .open_writer(&request.destination)
@@ -799,33 +975,48 @@ impl ParallelHttpTransport {
         request.bandwidth.begin(&request.download_id);
         let _bandwidth =
             BandwidthGuard::new(request.bandwidth.clone(), request.download_id.clone());
+        // The caller's closure is not `Send`; a local flag lets a blocking
+        // bandwidth wait run off the worker. A slice already granted finishes
+        // first, which bounds pause latency to one limiter window.
+        let stopped = Arc::new(AtomicBool::new(false));
 
         loop {
             if cancelled() {
                 return Err(TransportError::Cancelled);
             }
-            let read = response
-                .read(&mut buffer)
-                .map_err(|e| TransportError::Network(e.to_string()))?;
-            if read == 0 {
+            let Some(chunk) = response.chunk().await.map_err(|error| {
+                TransportError::Network(format!(
+                    "receiving the body failed after {offset} bytes: {}",
+                    describe_request_failure(&error)
+                ))
+            })?
+            else {
                 break;
-            }
-            sniffer.observe(&buffer[..read]);
+            };
+            sniffer.observe(&chunk);
             let mut written = 0;
-            while written < read {
+            while written < chunk.len() {
                 let slice = transfer_slice(
                     request.bandwidth.share(&request.download_id),
-                    read - written,
+                    chunk.len() - written,
                 );
-                if !request
-                    .bandwidth
-                    .acquire(&request.download_id, slice as u64, cancelled)
+                if !acquire_bandwidth(
+                    request.bandwidth.clone(),
+                    request.download_id.clone(),
+                    slice as u64,
+                    Arc::clone(&stopped),
+                )
+                .await?
                 {
                     return Err(TransportError::Cancelled);
                 }
                 writer
-                    .append(&buffer[written..written + slice])
-                    .map_err(|e| TransportError::Network(e.to_string()))?;
+                    .append(&chunk[written..written + slice])
+                    .map_err(|error| {
+                        TransportError::Network(format!(
+                            "writing the body to disk at byte {offset} failed: {error}"
+                        ))
+                    })?;
                 written += slice;
                 offset += slice as u64;
                 report_slice_progress(&mut throttle, Instant::now(), offset, total, on_progress);
@@ -885,7 +1076,7 @@ struct Resume {
 
 /// A response accepted for streaming.
 struct ValidatedResponse {
-    response: reqwest::blocking::Response,
+    response: reqwest::Response,
     status: StatusCode,
     offset: u64,
     total: Option<u64>,
@@ -945,16 +1136,149 @@ fn segment_len(start: u64, end: u64) -> u64 {
     end - start + 1
 }
 
+/// Pause that rate limiting imposes on every segment of one transfer.
+///
+/// One segment seeing `429` must hold back the others too: sixteen segments each
+/// retrying on their own would keep the burst that caused the refusal.
+struct RetryGate {
+    until: std::sync::Mutex<Option<Instant>>,
+}
+
+impl RetryGate {
+    fn shared() -> Arc<Self> {
+        Arc::new(Self {
+            until: std::sync::Mutex::new(None),
+        })
+    }
+
+    /// Holds every segment back until the wait ends, or returns false when the
+    /// transfer was cancelled while waiting.
+    async fn wait(&self, cancelled: &AtomicBool) -> bool {
+        loop {
+            let deadline = *self
+                .until
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(deadline) = deadline else {
+                return true;
+            };
+            let now = Instant::now();
+            if now >= deadline {
+                return true;
+            }
+            if cancelled.load(Ordering::SeqCst) {
+                return false;
+            }
+            tokio::time::sleep((deadline - now).min(POLL_INTERVAL)).await;
+        }
+    }
+
+    /// Makes every segment wait at least `wait` from now.
+    fn back_off(&self, wait: Duration) {
+        let deadline = Instant::now() + wait;
+        let mut until = self
+            .until
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if until.is_none_or(|current| current < deadline) {
+            *until = Some(deadline);
+        }
+    }
+}
+
+/// Reads `Retry-After` as whole seconds.
+///
+/// The HTTP-date form is ignored on purpose: the local backoff already covers it
+/// and parsing dates would add a dependency for a rare header shape.
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+}
+
+/// Delay before retry number `attempt` (1-based), doubling and then capped.
+fn retry_delay(attempt: usize) -> Duration {
+    let doublings = attempt.saturating_sub(1).min(4) as u32;
+    RETRY_DELAY
+        .saturating_mul(1 << doublings)
+        .min(MAX_RETRY_DELAY)
+}
+
+/// Returns true for request failures worth another attempt.
+///
+/// A reset, a refused connect or a timeout says nothing about the file, so the
+/// segment keeps its bytes and tries again. A builder or decode error is not
+/// transient and fails at once.
+fn is_retryable_request_error(error: &reqwest::Error) -> bool {
+    error.is_connect() || error.is_request() || error.is_timeout() || error.is_body()
+}
+
 /// Persists the segment manifest, surfacing a failed write instead of ignoring it.
 fn save_progress(progress: &SegmentProgress, path: &Path) -> Result<(), TransportError> {
     progress.save(path).map_err(TransportError::from)
 }
 
-/// Joins every worker so a panic cannot pass as a finished segment.
-fn join_workers(handles: Vec<std::thread::JoinHandle<()>>) -> Result<(), TransportError> {
+/// Names one segment in a message: index, requested range and progress.
+fn describe_segment(
+    segment_index: usize,
+    range: &str,
+    downloaded: u64,
+    segment_size: u64,
+) -> String {
+    format!("segment {segment_index} for {range} ({downloaded} of {segment_size} bytes)")
+}
+
+/// Describes a request failure with its kind and cause chain, without the URL.
+///
+/// `Display` for `reqwest::Error` embeds the URL, which can carry credentials, so
+/// the chain is walked from the source instead. The chain is what names a real
+/// cause: a DNS failure, a refused connection or a reset mid-body.
+fn describe_request_failure(error: &reqwest::Error) -> String {
+    let mut detail = error_kind(error).to_owned();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !text.is_empty() && !detail.contains(&text) {
+            detail.push_str(": ");
+            detail.push_str(&text);
+        }
+        source = cause.source();
+    }
+    detail
+}
+
+/// Names the phase of a transfer a `reqwest` failure belongs to.
+fn error_kind(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "timeout"
+    } else if error.is_connect() {
+        "connection failed"
+    } else if error.is_body() {
+        "response body failed"
+    } else if error.is_decode() {
+        "response decode failed"
+    } else if error.is_redirect() {
+        "redirect failed"
+    } else if error.is_request() {
+        "request failed"
+    } else if error.is_status() {
+        "status error"
+    } else {
+        "request failed"
+    }
+}
+
+/// Stops and joins every segment task, reporting a panic as a transport error.
+///
+/// The coordinator aborts before returning on every path so no segment can keep
+/// writing after the caller saw the result.
+async fn stop_segment_tasks(tasks: &mut JoinSet<()>) -> Result<(), TransportError> {
+    tasks.abort_all();
     let mut panicked = false;
-    for handle in handles {
-        if handle.join().is_err() {
+    while let Some(joined) = tasks.join_next().await {
+        if joined.is_err_and(|error| error.is_panic()) {
             panicked = true;
         }
     }
@@ -964,6 +1288,35 @@ fn join_workers(handles: Vec<std::thread::JoinHandle<()>>) -> Result<(), Transpo
         ));
     }
     Ok(())
+}
+
+/// Waits for `bytes` of bandwidth without parking a runtime worker.
+///
+/// The limiter blocks its caller, so it runs on the blocking pool while a limit
+/// is set. With no limit it acquires without locking and needs no offload.
+async fn acquire_bandwidth(
+    limiter: Arc<dyn BandwidthLimiter>,
+    download: DownloadId,
+    bytes: u64,
+    cancelled: Arc<AtomicBool>,
+) -> Result<bool, TransportError> {
+    if limiter.share(&download) == 0 {
+        return Ok(!cancelled.load(Ordering::SeqCst));
+    }
+    tokio::task::spawn_blocking(move || {
+        limiter.acquire(&download, bytes, &|| cancelled.load(Ordering::SeqCst))
+    })
+    .await
+    .map_err(|error| TransportError::Network(format!("bandwidth limiter stopped: {error}")))
+}
+
+/// Worker threads driving every socket in this transport.
+fn worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map_or(MAX_WORKER_THREADS, |count| {
+            count.get().min(MAX_WORKER_THREADS)
+        })
+        .max(2)
 }
 
 /// Rejects a result set unless every segment reported and reached its size.
@@ -1005,8 +1358,15 @@ fn fallback_is_safe(error: &TransportError) -> bool {
         TransportError::RangeIgnored | TransportError::RangeMismatch => true,
         // A 4xx on a ranged request, including 416 when the validator or the
         // size changed, means the server will not serve the parts asked for.
-        TransportError::HttpStatus(status) => (400..500).contains(status),
-        TransportError::Network(_) | TransportError::Cancelled => false,
+        // A rate limit or a request timeout says the opposite: the parts are
+        // fine, the server wants a slower pace, so the parallel session and its
+        // manifest survive instead of becoming one more request burst.
+        TransportError::HttpStatus(status) => {
+            (400..500).contains(status) && !RETRYABLE_STATUSES.contains(status)
+        }
+        TransportError::Network(_) | TransportError::Cancelled | TransportError::RateLimited => {
+            false
+        }
     }
 }
 
@@ -1152,9 +1512,56 @@ fn extract_hash(headers: &reqwest::header::HeaderMap) -> Option<String> {
         .map(str::to_owned)
 }
 
+impl ParallelHttpTransport {
+    /// Probes the source and routes the transfer to the parallel or single path.
+    async fn transfer(
+        &self,
+        request: &TransferRequest,
+        on_progress: &mut dyn FnMut(u64, Option<u64>),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<TransferOutcome, TransportError> {
+        if cancelled() {
+            return Err(TransportError::Cancelled);
+        }
+        let probe = self.probe(&request.url).await?;
+
+        // Parallel mode needs range support, a reported size, more than one part
+        // and a file large enough to be worth splitting.
+        if !should_use_parallel(probe.size, probe.supports_ranges, request.segment_count) {
+            return self
+                .download_single(request, &probe, on_progress, cancelled)
+                .await;
+        }
+
+        match self
+            .download_parallel(request, &probe, on_progress, cancelled)
+            .await
+        {
+            Ok(outcome) => Ok(outcome),
+            Err(error) if fallback_is_safe(&error) => {
+                tracing::warn!(
+                    download_id = request.download_id.as_str(),
+                    error = %error,
+                    "falling back to one stream because the server refused the byte ranges"
+                );
+                // The server cannot serve the parts we ask for. Discard the
+                // partial parallel state and fetch the file over one stream.
+                let _ = self.storage.reset(&request.destination);
+                // Report the fallback's own failure: a cancel or a network
+                // error during the retry is what the caller must see.
+                self.download_single(request, &probe, on_progress, cancelled)
+                    .await
+            }
+            // Retryable failures keep every downloaded byte and the manifest so
+            // the next attempt continues the same parallel session.
+            Err(error) => Err(error),
+        }
+    }
+}
+
 impl DownloadTransport for ParallelHttpTransport {
     fn probe_metadata(&self, url: &str) -> Result<SourceMetadata, TransportError> {
-        let probe = self.probe(url)?;
+        let probe = self.runtime.block_on(self.probe(url))?;
         Ok(SourceMetadata {
             size_bytes: probe.size,
             file_name: probe.file_name,
@@ -1168,31 +1575,8 @@ impl DownloadTransport for ParallelHttpTransport {
         on_progress: &mut dyn FnMut(u64, Option<u64>),
         cancelled: &dyn Fn() -> bool,
     ) -> Result<TransferOutcome, TransportError> {
-        if cancelled() {
-            return Err(TransportError::Cancelled);
-        }
-        let probe = self.probe(&request.url)?;
-
-        // Parallel mode needs range support, a reported size, more than one part
-        // and a file large enough to be worth splitting.
-        if !should_use_parallel(probe.size, probe.supports_ranges, request.segment_count) {
-            return self.download_single(request, &probe, on_progress, cancelled);
-        }
-
-        match self.download_parallel(request, &probe, on_progress, cancelled) {
-            Ok(outcome) => Ok(outcome),
-            Err(error) if fallback_is_safe(&error) => {
-                // The server cannot serve the parts we ask for. Discard the
-                // partial parallel state and fetch the file over one stream.
-                let _ = self.storage.reset(&request.destination);
-                // Report the fallback's own failure: a cancel or a network
-                // error during the retry is what the caller must see.
-                self.download_single(request, &probe, on_progress, cancelled)
-            }
-            // Retryable failures keep every downloaded byte and the manifest so
-            // the next attempt continues the same parallel session.
-            Err(error) => Err(error),
-        }
+        self.runtime
+            .block_on(self.transfer(request, on_progress, cancelled))
     }
 }
 
@@ -1200,10 +1584,10 @@ impl DownloadTransport for ParallelHttpTransport {
 mod tests {
     use super::*;
     use crate::FsStorage;
+    use std::collections::VecDeque;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     struct UnlimitedBandwidth;
@@ -1265,9 +1649,25 @@ mod tests {
 
     #[test]
     fn worker_panic_is_reported_instead_of_success() {
-        let handles = vec![std::thread::spawn(|| panic!("worker failure"))];
+        let runtime = test_runtime();
+        let mut tasks: JoinSet<()> = JoinSet::new();
 
-        assert!(join_workers(handles).is_err());
+        let result = runtime.block_on(async {
+            tasks.spawn(async { panic!("worker failure") });
+            // Let the task run so its panic is recorded before the drain.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            stop_segment_tasks(&mut tasks).await
+        });
+
+        assert!(result.is_err());
+    }
+
+    fn test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime")
     }
 
     #[test]
@@ -1557,6 +1957,11 @@ mod tests {
         assert!(fallback_is_safe(&TransportError::HttpStatus(403)));
         assert!(fallback_is_safe(&TransportError::HttpStatus(416)));
         assert!(!fallback_is_safe(&TransportError::HttpStatus(500)));
+        // A rate limit asks for a slower pace, not for a different strategy:
+        // resetting the parts would send the same burst over one stream.
+        assert!(!fallback_is_safe(&TransportError::HttpStatus(429)));
+        assert!(!fallback_is_safe(&TransportError::HttpStatus(408)));
+        assert!(!fallback_is_safe(&TransportError::RateLimited));
         assert!(!fallback_is_safe(&TransportError::Network(
             "connection reset".to_owned()
         )));
@@ -1594,7 +1999,13 @@ mod tests {
         let result = transport.download(&request, &mut |_, _| {}, &|| false);
 
         // The transient failure is the real one, not a fallback's second error.
-        assert!(matches!(result, Err(TransportError::Network(_))));
+        match result {
+            Err(TransportError::Network(message)) => {
+                assert!(message.contains("segment "), "{message}");
+                assert!(message.contains("failed while receiving"), "{message}");
+            }
+            other => panic!("expected a network failure, got {other:?}"),
+        }
         let progress_path = FsStorage::progress_path(&destination).expect("progress path");
         let saved = SegmentProgress::load(&progress_path)
             .expect("load")
@@ -1604,6 +2015,114 @@ mod tests {
         assert!(FsStorage::random_access_path(&destination)
             .expect("random access path")
             .exists());
+    }
+
+    #[test]
+    fn a_rate_limited_segment_backs_off_and_finishes_the_download() {
+        let body: Vec<u8> = (0..(2 * 1024 * 1024u32))
+            .map(|i| (i.wrapping_mul(2654435761) >> 16) as u8)
+            .collect();
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        // Two parts are refused once each with `Retry-After: 0`, so the retry is
+        // immediate and the transfer still finishes inside the retry budget.
+        let server =
+            RangeServer::start_refusing(body.clone(), vec![429, 429], Some("0"), Arc::clone(&hits));
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("rate-limited.bin");
+        let transport = ParallelHttpTransport::new(Arc::new(FsStorage)).expect("transport");
+        let request = test_request(&server.url, &destination, 4);
+
+        let outcome = transport
+            .download(&request, &mut |_, _| {}, &|| false)
+            .expect("the retry should finish the download");
+
+        assert_eq!(outcome.downloaded, body.len() as u64);
+        assert_eq!(std::fs::read(&destination).expect("read"), body);
+        // The refused parts were asked for again.
+        let retried: Vec<(u64, u64)> = server
+            .hits()
+            .into_iter()
+            .filter(|(start, _)| *start > 0)
+            .collect();
+        assert!(!retried.is_empty(), "a part was retried");
+    }
+
+    #[test]
+    fn a_persistent_rate_limit_is_reported_without_resetting_the_parts() {
+        let body: Vec<u8> = (0..(2 * 1024 * 1024u32))
+            .map(|i| (i.wrapping_mul(2654435761) >> 16) as u8)
+            .collect();
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let server =
+            RangeServer::start_refusing(body.clone(), vec![429; 40], Some("0"), Arc::clone(&hits));
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("persistent.bin");
+        let transport = ParallelHttpTransport::new(Arc::new(FsStorage)).expect("transport");
+        let request = test_request(&server.url, &destination, 4);
+
+        let result = transport.download(&request, &mut |_, _| {}, &|| false);
+
+        assert_eq!(result, Err(TransportError::RateLimited));
+        // The manifest survives, so the next attempt resumes the same session.
+        let progress_path = FsStorage::progress_path(&destination).expect("progress path");
+        assert!(SegmentProgress::load(&progress_path)
+            .expect("load")
+            .is_some());
+    }
+
+    #[test]
+    fn retry_after_reads_only_whole_seconds() {
+        assert_eq!(
+            retry_after(&headers(&[("retry-after", "5")])),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            retry_after(&headers(&[("retry-after", "0")])),
+            Some(Duration::ZERO)
+        );
+        // The HTTP-date form is deliberately ignored.
+        assert_eq!(
+            retry_after(&headers(&[(
+                "retry-after",
+                "Wed, 21 Oct 2015 07:28:00 GMT"
+            )])),
+            None
+        );
+        assert_eq!(retry_after(&headers(&[])), None);
+    }
+
+    #[test]
+    fn retry_delay_doubles_and_then_stops_growing() {
+        assert_eq!(retry_delay(1), RETRY_DELAY);
+        assert_eq!(retry_delay(2), Duration::from_secs(4));
+        assert_eq!(retry_delay(3), Duration::from_secs(8));
+        assert_eq!(retry_delay(99), MAX_RETRY_DELAY);
+    }
+
+    #[test]
+    fn a_cooldown_holds_a_segment_until_the_deadline() {
+        let runtime = test_runtime();
+        let gate = RetryGate::shared();
+        gate.back_off(Duration::from_millis(20));
+        let started = Instant::now();
+
+        let allowed = runtime.block_on(gate.wait(&AtomicBool::new(false)));
+
+        assert!(allowed);
+        assert!(started.elapsed() >= Duration::from_millis(20));
+    }
+
+    #[test]
+    fn a_cancelled_segment_leaves_the_cooldown_at_once() {
+        let runtime = test_runtime();
+        let gate = RetryGate::shared();
+        gate.back_off(Duration::from_secs(30));
+        let started = Instant::now();
+
+        let allowed = runtime.block_on(gate.wait(&AtomicBool::new(true)));
+
+        assert!(!allowed);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
@@ -1631,20 +2150,23 @@ mod tests {
         let storage: Arc<dyn DownloadStorage> = Arc::new(FsStorage);
         let request = test_request(&server.url, destination, 4);
         let cancelled = Arc::new(AtomicBool::new(false));
-        let (events, _receiver) = std::sync::mpsc::channel();
-        ParallelHttpTransport::download_segment_static(
-            &transport.client,
-            &request,
-            &storage,
-            destination,
-            0,
-            segment.0,
-            segment.1,
-            0,
-            None,
-            cancelled,
-            &events,
-        )
+        let (events, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        transport
+            .runtime
+            .block_on(ParallelHttpTransport::download_segment(
+                &transport.client,
+                &request,
+                &storage,
+                destination,
+                0,
+                segment.0,
+                segment.1,
+                0,
+                None,
+                cancelled,
+                &RetryGate::shared(),
+                &events,
+            ))
     }
 
     /// Serves a body over HTTP/1.1, optionally honouring byte ranges.
@@ -1665,6 +2187,8 @@ mod tests {
                 false,
                 Arc::new(Mutex::new(Vec::new())),
                 None,
+                Arc::new(Mutex::new(VecDeque::new())),
+                None,
             )
         }
 
@@ -1678,6 +2202,8 @@ mod tests {
                 false,
                 Arc::new(Mutex::new(Vec::new())),
                 Some(delay),
+                Arc::new(Mutex::new(VecDeque::new())),
+                None,
             )
         }
 
@@ -1690,6 +2216,8 @@ mod tests {
                 true,
                 false,
                 Arc::new(Mutex::new(Vec::new())),
+                None,
+                Arc::new(Mutex::new(VecDeque::new())),
                 None,
             )
         }
@@ -1704,6 +2232,8 @@ mod tests {
                 true,
                 Arc::new(Mutex::new(Vec::new())),
                 None,
+                Arc::new(Mutex::new(VecDeque::new())),
+                None,
             )
         }
 
@@ -1713,9 +2243,45 @@ mod tests {
             close_after: bool,
             hits: Arc<Mutex<Vec<(u64, u64)>>>,
         ) -> Self {
-            Self::start_with_mode(body, honor_ranges, close_after, false, false, hits, None)
+            Self::start_with_mode(
+                body,
+                honor_ranges,
+                close_after,
+                false,
+                false,
+                hits,
+                None,
+                Arc::new(Mutex::new(VecDeque::new())),
+                None,
+            )
         }
 
+        /// Refuses the next range requests with `status`, then serves normally.
+        ///
+        /// Status zero closes the connection without a response, which is what a
+        /// host does when it drops a client mid-request.
+        fn start_refusing(
+            body: Vec<u8>,
+            statuses: Vec<u16>,
+            retry_after: Option<&'static str>,
+            hits: Arc<Mutex<Vec<(u64, u64)>>>,
+        ) -> Self {
+            Self::start_with_mode(
+                body,
+                true,
+                true,
+                false,
+                false,
+                hits,
+                None,
+                Arc::new(Mutex::new(statuses.into())),
+                retry_after,
+            )
+        }
+
+        // Test scaffolding: one constructor carries every knob the fake server
+        // exposes, and the narrow wrappers below name the intent of each test.
+        #[allow(clippy::too_many_arguments)]
         fn start_with_mode(
             body: Vec<u8>,
             honor_ranges: bool,
@@ -1724,6 +2290,8 @@ mod tests {
             truncate: bool,
             hits: Arc<Mutex<Vec<(u64, u64)>>>,
             chunk_delay: Option<Duration>,
+            plan: Arc<Mutex<VecDeque<u16>>>,
+            retry_after: Option<&'static str>,
         ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
             let url = format!("http://{}/file.bin", listener.local_addr().expect("addr"));
@@ -1732,6 +2300,7 @@ mod tests {
             let flag = Arc::clone(&stop);
             let body = Arc::new(body);
             let hits_for_thread = Arc::clone(&hits);
+            let plan_for_thread = Arc::clone(&plan);
             let handle = std::thread::spawn(move || {
                 while !flag.load(Ordering::SeqCst) {
                     let (mut stream, _) = match listener.accept() {
@@ -1754,6 +2323,8 @@ mod tests {
                         truncate,
                         &hits,
                         chunk_delay,
+                        &plan_for_thread,
+                        retry_after,
                     );
                 }
             });
@@ -1789,6 +2360,8 @@ mod tests {
         truncate: bool,
         hits: &Mutex<Vec<(u64, u64)>>,
         chunk_delay: Option<Duration>,
+        plan: &Mutex<VecDeque<u16>>,
+        retry_after: Option<&str>,
     ) -> std::io::Result<()> {
         let mut reader = BufReader::new(stream.try_clone()?);
         let mut request_line = String::new();
@@ -1818,6 +2391,27 @@ mod tests {
 
         let total = body.len() as u64;
         let write_body = method != "HEAD";
+
+        // The probe asks for one byte and must succeed, so a scripted refusal
+        // only ever applies to a real part.
+        let is_probe = matches!(range, Some((0, Some(0))));
+        if !is_probe {
+            let planned = plan.lock().ok().and_then(|mut queue| queue.pop_front());
+            if let Some(status) = planned {
+                // Status zero stands for a server that hangs up mid-request.
+                if status == 0 {
+                    return Ok(());
+                }
+                let retry = retry_after
+                    .map(|value| format!("Retry-After: {value}\r\n"))
+                    .unwrap_or_default();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Refused\r\n{retry}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )?;
+                return stream.flush();
+            }
+        }
 
         if honor_ranges {
             if let Some((start, requested_end)) = range {
@@ -1934,7 +2528,8 @@ mod tests {
         };
 
         let outcome = transport
-            .download_single(&request, &probe, &mut |_, _| {}, &|| false)
+            .runtime
+            .block_on(transport.download_single(&request, &probe, &mut |_, _| {}, &|| false))
             .expect("download");
 
         // Still a 416-triggered publish would rename the sparse file and report
@@ -1961,6 +2556,189 @@ mod tests {
         assert_eq!(
             parse_content_range_total(headers.get(CONTENT_RANGE).and_then(|v| v.to_str().ok())),
             Some(2048)
+        );
+    }
+
+    #[test]
+    fn downloads_a_file_in_sixteen_parts() {
+        let body: Vec<u8> = (0..(2 * 1024 * 1024u32))
+            .map(|i| (i.wrapping_mul(2654435761) >> 16) as u8)
+            .collect();
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let server = RangeServer::start_with_hits(body.clone(), true, true, Arc::clone(&hits));
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("sixteen.bin");
+        let transport = ParallelHttpTransport::new(Arc::new(FsStorage)).expect("transport");
+        let request = test_request(&server.url, &destination, 16);
+
+        let outcome = transport
+            .download(&request, &mut |_, _| {}, &|| false)
+            .expect("download");
+
+        assert_eq!(outcome.downloaded, body.len() as u64);
+        assert_eq!(std::fs::read(&destination).expect("read"), body);
+        let mut starts: Vec<u64> = hits
+            .lock()
+            .expect("hits")
+            .iter()
+            .filter(|(start, end)| end > start)
+            .map(|(start, _)| *start)
+            .collect();
+        starts.sort_unstable();
+        starts.dedup();
+        assert_eq!(starts.len(), 16, "expected sixteen parts, got {starts:?}");
+    }
+
+    #[test]
+    fn stopping_segment_tasks_ends_every_writer() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("stopped.bin");
+        std::fs::write(&destination, b"").expect("create");
+        let runtime = test_runtime();
+        let mut tasks: JoinSet<()> = JoinSet::new();
+        let path = destination.clone();
+
+        runtime.block_on(async {
+            tasks.spawn(async move {
+                // One write, then an await point an abort can reach. A task that
+                // survived the drain would write again after the caller returned.
+                std::fs::write(&path, b"one").expect("write");
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                std::fs::write(&path, b"two").expect("write");
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            stop_segment_tasks(&mut tasks).await.expect("stop");
+        });
+
+        assert_eq!(std::fs::read(&destination).expect("read"), b"one");
+    }
+
+    #[test]
+    fn worker_count_stays_within_the_parallel_bounds() {
+        assert!((2..=MAX_WORKER_THREADS).contains(&worker_count()));
+    }
+
+    #[test]
+    fn unlimited_bandwidth_skips_the_limiter() {
+        let runtime = test_runtime();
+        let calls = Arc::new(Mutex::new(0));
+        let limiter = Arc::new(FixedShareLimiter {
+            share: 0,
+            grant: false,
+            calls: Arc::clone(&calls),
+        });
+
+        let granted = runtime
+            .block_on(acquire_bandwidth(
+                limiter,
+                DownloadId::from_generated("limiter-test"),
+                1024,
+                Arc::new(AtomicBool::new(false)),
+            ))
+            .expect("acquire");
+
+        assert!(granted);
+        assert_eq!(*calls.lock().expect("calls"), 0);
+    }
+
+    #[test]
+    fn limited_bandwidth_waits_off_the_worker_and_reports_a_denial() {
+        let runtime = test_runtime();
+        let calls = Arc::new(Mutex::new(0));
+        let limiter = Arc::new(FixedShareLimiter {
+            share: 4096,
+            grant: false,
+            calls: Arc::clone(&calls),
+        });
+
+        let granted = runtime
+            .block_on(acquire_bandwidth(
+                limiter,
+                DownloadId::from_generated("limiter-test"),
+                1024,
+                Arc::new(AtomicBool::new(false)),
+            ))
+            .expect("acquire");
+
+        assert!(!granted);
+        assert_eq!(*calls.lock().expect("calls"), 1);
+    }
+
+    #[test]
+    fn limited_bandwidth_reports_a_grant() {
+        let runtime = test_runtime();
+        let calls = Arc::new(Mutex::new(0));
+        let limiter = Arc::new(FixedShareLimiter {
+            share: 4096,
+            grant: true,
+            calls: Arc::clone(&calls),
+        });
+
+        let granted = runtime
+            .block_on(acquire_bandwidth(
+                limiter,
+                DownloadId::from_generated("limiter-test"),
+                1024,
+                Arc::new(AtomicBool::new(false)),
+            ))
+            .expect("acquire");
+
+        assert!(granted);
+        assert_eq!(*calls.lock().expect("calls"), 1);
+    }
+
+    /// Limiter that reports a fixed share and records how often it was asked.
+    struct FixedShareLimiter {
+        share: u64,
+        grant: bool,
+        calls: Arc<Mutex<u32>>,
+    }
+
+    impl BandwidthLimiter for FixedShareLimiter {
+        fn begin(&self, _: &DownloadId) {}
+        fn end(&self, _: &DownloadId) {}
+        fn share(&self, _: &DownloadId) -> u64 {
+            self.share
+        }
+        fn acquire(&self, _: &DownloadId, _: u64, _: &dyn Fn() -> bool) -> bool {
+            *self.calls.lock().expect("calls") += 1;
+            self.grant
+        }
+        fn set_limit(&self, _: u64) {}
+    }
+
+    #[test]
+    fn a_segment_is_named_with_its_range_and_progress() {
+        assert_eq!(
+            describe_segment(3, "bytes=300-399", 40, 100),
+            "segment 3 for bytes=300-399 (40 of 100 bytes)"
+        );
+    }
+
+    #[test]
+    fn a_failed_request_names_its_cause_without_the_url() {
+        let runtime = test_runtime();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("addr");
+        // Nothing listens on the port once it is closed, so the connection is
+        // refused immediately instead of waiting for a reply.
+        drop(listener);
+        let url = format!("http://{address}/file.bin");
+
+        let detail = runtime.block_on(async {
+            let error = reqwest::Client::new()
+                .get(&url)
+                .send()
+                .await
+                .expect_err("the port is closed");
+            describe_request_failure(&error)
+        });
+
+        assert!(detail.starts_with("connection failed"), "{detail}");
+        assert!(!detail.contains("http://"), "the URL leaked: {detail}");
+        assert!(
+            !detail.contains(&address.to_string()),
+            "the address leaked: {detail}"
         );
     }
 
