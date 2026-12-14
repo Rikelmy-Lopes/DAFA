@@ -101,6 +101,9 @@ pub(super) async fn download_parallel(
     let cancelled_flag = Arc::new(AtomicBool::new(false));
     let gate = RetryGate::shared();
     let request = Arc::new(request.clone());
+    // One registration per transfer, not per worker: every segment clones it,
+    // and the last owner drops it after the coordinator stops all of them.
+    let bandwidth = BandwidthGuard::new(request.bandwidth.clone(), request.download_id.clone());
     let client = client.clone();
     let (events, mut received) = mpsc::unbounded_channel();
 
@@ -110,6 +113,7 @@ pub(super) async fn download_parallel(
         let client = client.clone();
         let cancelled_flag = cancelled_flag.clone();
         let gate = Arc::clone(&gate);
+        let bandwidth = bandwidth.clone();
         let events = events.clone();
         let storage = storage.clone();
         let destination = request.destination.clone();
@@ -117,6 +121,9 @@ pub(super) async fn download_parallel(
         let validator = progress.get_validator(segment_index).cloned();
 
         tasks.spawn(async move {
+            // Keep this worker's clone alive for the whole segment. The
+            // coordinator's clone ends the registration once every worker stopped.
+            let _worker = bandwidth;
             let result = download_segment(
                 &client,
                 &request,
@@ -445,10 +452,9 @@ async fn download_segment(
             validator = Some(current);
         }
 
-        request.bandwidth.begin(&request.download_id);
-        let _bandwidth =
-            BandwidthGuard::new(request.bandwidth.clone(), request.download_id.clone());
-
+        // The transfer's registration is owned by the coordinator and cloned
+        // here. Dropping this worker's guard must not unregister the download
+        // while other segments are still writing.
         // Absolute file position of the next byte of this response. The body
         // may arrive in several reads, so the position must carry across
         // reads, not restart at zero for every chunk.
@@ -620,6 +626,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -743,6 +750,97 @@ mod tests {
         assert!(progress
             .iter()
             .any(|(offset, _)| *offset == body.len() as u64));
+    }
+
+    /// Counters shared by the counting limiter.
+    #[derive(Default)]
+    struct Counters {
+        begins: AtomicUsize,
+        ends: AtomicUsize,
+        active: AtomicUsize,
+    }
+
+    /// Limiter that counts registrations and still allows every request.
+    #[derive(Default)]
+    struct CountingBandwidth {
+        counters: Arc<Counters>,
+    }
+
+    impl CountingBandwidth {
+        fn with_counters() -> (Arc<dyn BandwidthLimiter>, Arc<Counters>) {
+            let counters = Arc::new(Counters::default());
+            let limiter: Arc<dyn BandwidthLimiter> = Arc::new(Self {
+                counters: Arc::clone(&counters),
+            });
+            (limiter, counters)
+        }
+    }
+
+    impl BandwidthLimiter for CountingBandwidth {
+        fn begin(&self, _: &DownloadId) {
+            self.counters.begins.fetch_add(1, Ordering::SeqCst);
+            self.counters.active.fetch_add(1, Ordering::SeqCst);
+        }
+        fn end(&self, _: &DownloadId) {
+            self.counters.ends.fetch_add(1, Ordering::SeqCst);
+            self.counters.active.fetch_sub(1, Ordering::SeqCst);
+        }
+        fn share(&self, _: &DownloadId) -> u64 {
+            0
+        }
+        fn acquire(&self, _: &DownloadId, _: u64, _: &dyn Fn() -> bool) -> bool {
+            true
+        }
+        fn set_limit(&self, _: u64) {}
+    }
+
+    #[test]
+    fn parallel_download_registers_the_transfer_once() {
+        let body: Vec<u8> = (0..(2 * 1024 * 1024u32))
+            .map(|i| (i.wrapping_mul(2654435761) >> 16) as u8)
+            .collect();
+        let server = RangeServer::start(body.clone(), true, true);
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("registered.bin");
+        let storage: Arc<dyn DownloadStorage> = Arc::new(FsStorage);
+        let (limiter, counters) = CountingBandwidth::with_counters();
+        let request = TransferRequest {
+            url: server.url.clone(),
+            destination,
+            segment_count: 4,
+            download_id: DownloadId::from_generated("parallel-register"),
+            bandwidth: limiter,
+        };
+
+        let runtime = test_runtime();
+        let outcome = runtime
+            .block_on(async {
+                super::download_parallel(
+                    &reqwest::Client::new(),
+                    &storage,
+                    &request,
+                    &probe::ProbeResult {
+                        size: Some(body.len() as u64),
+                        supports_ranges: true,
+                        file_name: None,
+                        extension: None,
+                        expected_hash: None,
+                    },
+                    &mut |_, _| {},
+                    &|| false,
+                )
+                .await
+            })
+            .expect("download");
+
+        assert_eq!(outcome.downloaded, body.len() as u64);
+        assert_eq!(
+            counters.begins.load(Ordering::SeqCst),
+            1,
+            "one registration per transfer"
+        );
+        assert_eq!(counters.ends.load(Ordering::SeqCst), 1, "one release");
+        assert_eq!(counters.active.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -1138,20 +1236,26 @@ mod tests {
         let request = test_request(&server.url, destination, 4);
         let cancelled = Arc::new(AtomicBool::new(false));
         let (events, _receiver) = mpsc::unbounded_channel();
-        test_runtime().block_on(download_segment(
-            &reqwest::Client::new(),
-            &request,
-            &storage,
-            destination,
-            0,
-            segment.0,
-            segment.1,
-            0,
-            None,
-            cancelled,
-            &RetryGate::shared(),
-            &events,
-        ))
+        let bandwidth = BandwidthGuard::new(request.bandwidth.clone(), request.download_id.clone());
+        test_runtime().block_on(async {
+            // Hold this worker's registration for the whole segment.
+            let _worker = bandwidth;
+            download_segment(
+                &reqwest::Client::new(),
+                &request,
+                &storage,
+                destination,
+                0,
+                segment.0,
+                segment.1,
+                0,
+                None,
+                cancelled,
+                &RetryGate::shared(),
+                &events,
+            )
+            .await
+        })
     }
 
     /// Serves a body over HTTP/1.1, optionally honouring byte ranges.

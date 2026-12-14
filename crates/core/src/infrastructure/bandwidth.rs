@@ -1,26 +1,53 @@
 //! Bandwidth coordination for downloads.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::application::ports::BandwidthLimiter;
 use crate::domain::download::DownloadId;
 
-/// Ends bandwidth sharing when the transfer finishes, fails or is cancelled.
+/// Holds a download's registration in the bandwidth limiter.
+///
+/// A parallel transfer has several workers on one download, so clones share a
+/// single reference count. The download stays registered until the last clone
+/// drops, which stops an early-finishing segment from releasing the others.
 pub(super) struct BandwidthGuard {
+    inner: Arc<Lease>,
+}
+
+struct Lease {
     limiter: Arc<dyn BandwidthLimiter>,
     download: DownloadId,
+    holders: AtomicUsize,
 }
 
 impl BandwidthGuard {
     pub(super) fn new(limiter: Arc<dyn BandwidthLimiter>, download: DownloadId) -> Self {
-        Self { limiter, download }
+        limiter.begin(&download);
+        Self {
+            inner: Arc::new(Lease {
+                limiter,
+                download,
+                holders: AtomicUsize::new(1),
+            }),
+        }
+    }
+}
+
+impl Clone for BandwidthGuard {
+    fn clone(&self) -> Self {
+        self.inner.holders.fetch_add(1, Ordering::AcqRel);
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
     }
 }
 
 impl Drop for BandwidthGuard {
     fn drop(&mut self) {
-        self.limiter.end(&self.download);
+        if self.inner.holders.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.inner.limiter.end(&self.inner.download);
+        }
     }
 }
 
@@ -52,6 +79,7 @@ pub(super) async fn acquire_bandwidth(
 mod tests {
     use super::*;
     use crate::application::ports::BandwidthLimiter;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Mutex};
 
     #[test]
@@ -121,6 +149,77 @@ mod tests {
 
         assert!(granted);
         assert_eq!(*calls.lock().expect("calls"), 1);
+    }
+
+    #[test]
+    fn a_guard_clone_keeps_the_download_registered() {
+        let (limiter, counters) = CountingLimiter::with_counters();
+        let download = DownloadId::from_generated("lease-test");
+        let guard = BandwidthGuard::new(limiter, download.clone());
+        let first = guard.clone();
+        let second = guard.clone();
+
+        assert_eq!(counters.begins.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.active.load(Ordering::SeqCst), 1);
+
+        drop(first);
+        assert_eq!(
+            counters.active.load(Ordering::SeqCst),
+            1,
+            "one worker still holds the lease"
+        );
+        drop(second);
+        assert_eq!(
+            counters.active.load(Ordering::SeqCst),
+            1,
+            "the coordinator still holds the lease"
+        );
+
+        drop(guard);
+        assert_eq!(counters.ends.load(Ordering::SeqCst), 1);
+        assert_eq!(counters.active.load(Ordering::SeqCst), 0);
+    }
+
+    /// Counters shared by the counting limiter.
+    #[derive(Default)]
+    struct Counters {
+        begins: AtomicUsize,
+        ends: AtomicUsize,
+        active: AtomicUsize,
+    }
+
+    /// Limiter that counts registrations and still allows every request.
+    #[derive(Default)]
+    struct CountingLimiter {
+        counters: Arc<Counters>,
+    }
+
+    impl CountingLimiter {
+        fn with_counters() -> (Arc<dyn BandwidthLimiter>, Arc<Counters>) {
+            let counters = Arc::new(Counters::default());
+            let limiter: Arc<dyn BandwidthLimiter> = Arc::new(Self {
+                counters: Arc::clone(&counters),
+            });
+            (limiter, counters)
+        }
+    }
+
+    impl BandwidthLimiter for CountingLimiter {
+        fn begin(&self, _: &DownloadId) {
+            self.counters.begins.fetch_add(1, Ordering::SeqCst);
+            self.counters.active.fetch_add(1, Ordering::SeqCst);
+        }
+        fn end(&self, _: &DownloadId) {
+            self.counters.ends.fetch_add(1, Ordering::SeqCst);
+            self.counters.active.fetch_sub(1, Ordering::SeqCst);
+        }
+        fn share(&self, _: &DownloadId) -> u64 {
+            0
+        }
+        fn acquire(&self, _: &DownloadId, _: u64, _: &dyn Fn() -> bool) -> bool {
+            true
+        }
+        fn set_limit(&self, _: u64) {}
     }
 
     /// Limiter that reports a fixed share and records how often it was asked.
