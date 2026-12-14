@@ -18,6 +18,9 @@ pub enum TransportError {
     /// The server rejected the request.
     #[error("server returned status {0}")]
     HttpStatus(u16),
+    /// The server ignored a byte-range request and sent the whole representation.
+    #[error("server ignored the byte range request")]
+    RangeIgnored,
     /// The request was cancelled by the application.
     #[error("transfer cancelled")]
     Cancelled,

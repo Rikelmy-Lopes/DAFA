@@ -436,6 +436,31 @@ impl ParallelHttpTransport {
                 return Err(TransportError::HttpStatus(status.as_u16()));
             }
 
+            // A 200 response to a ranged request means the server ignored the
+            // range or the validator no longer matches. Writing it here would
+            // overwrite the neighbouring segments.
+            if status == StatusCode::OK {
+                let _ = writer.finish();
+                return Err(TransportError::RangeIgnored);
+            }
+
+            // Only a 206 whose Content-Range matches the requested bytes may
+            // reach the file. Anything else would land outside this segment.
+            let served_range = response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_content_range_bounds);
+            let range_matches = served_range.is_some_and(|(start, end)| {
+                start == range_start && end >= start && end <= segment_end
+            });
+            if status != StatusCode::PARTIAL_CONTENT || !range_matches {
+                let _ = writer.finish();
+                return Err(TransportError::Network(
+                    "segment response does not match the requested range".to_owned(),
+                ));
+            }
+
             if let Some(current) = validator_from_headers(response.headers()) {
                 validator = Some(current);
             }
@@ -455,8 +480,9 @@ impl ParallelHttpTransport {
                     return Err(TransportError::Cancelled);
                 }
 
+                let limit = segment_read_limit(position, segment_end, buffer.len());
                 let read = response
-                    .read(&mut buffer)
+                    .read(&mut buffer[..limit])
                     .map_err(|e| TransportError::Network(e.to_string()))?;
 
                 if read == 0 {
@@ -886,9 +912,24 @@ fn validator_from_headers(headers: &reqwest::header::HeaderMap) -> Option<String
 }
 
 fn parse_content_range_start(value: &str) -> Option<u64> {
-    let (_, range) = value.split_once(' ')?;
-    let (start, _) = range.split_once('-')?;
-    start.parse().ok()
+    parse_content_range_bounds(value).map(|(start, _)| start)
+}
+
+/// Parses the served bounds from a `Content-Range: bytes <start>-<end>/<total>`.
+fn parse_content_range_bounds(value: &str) -> Option<(u64, u64)> {
+    let (unit, range) = value.split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (start, rest) = range.split_once('-')?;
+    let (end, _) = rest.split_once('/')?;
+    Some((start.trim().parse().ok()?, end.trim().parse().ok()?))
+}
+
+/// Caps one response read so it never crosses the end of this segment.
+fn segment_read_limit(position: u64, segment_end: u64, buffer_len: usize) -> usize {
+    let owed = (segment_end + 1).saturating_sub(position);
+    owed.min(buffer_len as u64) as usize
 }
 
 fn parse_content_range_total(value: Option<&str>) -> Option<u64> {
@@ -1023,7 +1064,7 @@ mod tests {
     use crate::FsStorage;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -1199,6 +1240,72 @@ mod tests {
         assert_eq!(loaded.segment_downloaded(2), 0);
     }
 
+    #[test]
+    fn segment_request_rejects_a_full_body_response() {
+        let body = vec![7_u8; 64];
+        let server = RangeServer::start(body, false, true);
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("partial.bin");
+
+        let result = download_one_segment(&server, &destination, (0, 9));
+
+        // The whole body must never be written at the segment offset.
+        assert_eq!(result, Err(TransportError::RangeIgnored));
+    }
+
+    #[test]
+    fn segment_request_rejects_a_range_that_extends_past_the_segment() {
+        let body: Vec<u8> = (0..64).map(|i| i as u8).collect();
+        let server = RangeServer::start_overlong(body);
+        let directory = tempfile::tempdir().expect("tempdir");
+        let destination = directory.path().join("partial.bin");
+
+        let result = download_one_segment(&server, &destination, (0, 9));
+
+        assert!(matches!(result, Err(TransportError::Network(_))));
+    }
+
+    #[test]
+    fn segment_read_limit_never_crosses_the_segment_end() {
+        assert_eq!(segment_read_limit(0, 9, 256), 10);
+        assert_eq!(segment_read_limit(5, 9, 256), 5);
+        assert_eq!(segment_read_limit(9, 9, 256), 1);
+        assert_eq!(segment_read_limit(10, 9, 256), 0);
+        assert_eq!(segment_read_limit(0, 99, 16), 16);
+    }
+
+    #[test]
+    fn content_range_bounds_parses_a_partial_response() {
+        assert_eq!(parse_content_range_bounds("bytes 10-19/60"), Some((10, 19)));
+        assert_eq!(parse_content_range_bounds("bytes */60"), None);
+    }
+
+    /// Runs one segment request directly against a local server.
+    fn download_one_segment(
+        server: &RangeServer,
+        destination: &Path,
+        segment: (u64, u64),
+    ) -> Result<(u64, Option<String>), TransportError> {
+        let transport = ParallelHttpTransport::new(Arc::new(FsStorage)).expect("transport");
+        let storage: Arc<dyn DownloadStorage> = Arc::new(FsStorage);
+        let request = test_request(&server.url, destination, 4);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (events, _receiver) = std::sync::mpsc::channel();
+        ParallelHttpTransport::download_segment_static(
+            &transport.client,
+            &request,
+            &storage,
+            destination,
+            0,
+            segment.0,
+            segment.1,
+            0,
+            None,
+            cancelled,
+            &events,
+        )
+    }
+
     /// Serves a body over HTTP/1.1, optionally honouring byte ranges.
     struct RangeServer {
         url: String,
@@ -1209,18 +1316,34 @@ mod tests {
 
     impl RangeServer {
         fn start(body: Vec<u8>, honor_ranges: bool, close_after: bool) -> Self {
-            Self::start_with_hits(
+            Self::start_with_mode(
                 body,
                 honor_ranges,
                 close_after,
+                false,
                 Arc::new(Mutex::new(Vec::new())),
             )
+        }
+
+        /// Answers every range with a 206 that extends past the requested end.
+        fn start_overlong(body: Vec<u8>) -> Self {
+            Self::start_with_mode(body, true, true, true, Arc::new(Mutex::new(Vec::new())))
         }
 
         fn start_with_hits(
             body: Vec<u8>,
             honor_ranges: bool,
             close_after: bool,
+            hits: Arc<Mutex<Vec<(u64, u64)>>>,
+        ) -> Self {
+            Self::start_with_mode(body, honor_ranges, close_after, false, hits)
+        }
+
+        fn start_with_mode(
+            body: Vec<u8>,
+            honor_ranges: bool,
+            close_after: bool,
+            overlong: bool,
             hits: Arc<Mutex<Vec<(u64, u64)>>>,
         ) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -1243,7 +1366,14 @@ mod tests {
                     stream.set_nonblocking(false).expect("blocking");
                     let body = Arc::clone(&body);
                     let hits = Arc::clone(&hits_for_thread);
-                    let _ = handle_connection(&mut stream, &body, honor_ranges, close_after, &hits);
+                    let _ = handle_connection(
+                        &mut stream,
+                        &body,
+                        honor_ranges,
+                        close_after,
+                        overlong,
+                        &hits,
+                    );
                 }
             });
             Self {
@@ -1273,6 +1403,7 @@ mod tests {
         body: &[u8],
         honor_ranges: bool,
         close_after: bool,
+        overlong: bool,
         hits: &Mutex<Vec<(u64, u64)>>,
     ) -> std::io::Result<()> {
         let mut reader = BufReader::new(stream.try_clone()?);
@@ -1316,7 +1447,12 @@ mod tests {
                     )?;
                     return stream.flush();
                 }
-                let end = requested_end.unwrap_or(total - 1).min(total - 1);
+                let end = if overlong {
+                    total - 1
+                } else {
+                    requested_end.unwrap_or(total - 1)
+                }
+                .min(total - 1);
                 let slice = &body[start as usize..=end as usize];
                 let header = format!(
                     "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nAccept-Ranges: bytes\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
