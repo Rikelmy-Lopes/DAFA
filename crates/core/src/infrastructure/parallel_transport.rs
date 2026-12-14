@@ -231,6 +231,10 @@ impl ParallelHttpTransport {
         ))?;
         let ranges = segment_ranges(total_size, request.segment_count);
         let segment_count = ranges.len();
+        let expected_segments: Vec<u64> = ranges
+            .iter()
+            .map(|&(start, end)| segment_len(start, end))
+            .collect();
 
         // Load or create segment progress, discarding stale bookkeeping when the
         // file size or part count changed between runs.
@@ -264,6 +268,7 @@ impl ParallelHttpTransport {
         let client = self.client.clone();
         let (tx, rx) = mpsc::channel();
 
+        let mut handles = Vec::with_capacity(segment_count);
         for (segment_index, (segment_start, segment_end)) in ranges.into_iter().enumerate() {
             let request = request.clone();
             let client = client.clone();
@@ -274,7 +279,7 @@ impl ParallelHttpTransport {
             let initial_downloaded = progress.segment_downloaded(segment_index);
             let validator = progress.get_validator(segment_index).cloned();
 
-            thread::spawn(move || {
+            handles.push(thread::spawn(move || {
                 let result = Self::download_segment_static(
                     &client,
                     &request,
@@ -289,10 +294,12 @@ impl ParallelHttpTransport {
                     &events,
                 );
                 let _ = events.send(SegmentEvent::Finished(segment_index, result));
-            });
+            }));
         }
 
         drop(tx); // Close sender so rx knows when all done
+
+        let mut completed = vec![false; segment_count];
 
         let mut live_downloaded = progress.total_downloaded();
         let mut failure: Option<TransportError> = None;
@@ -313,6 +320,9 @@ impl ParallelHttpTransport {
                         progress.update_segment(segment_index, downloaded);
                         if let Some(validator) = validator {
                             progress.set_validator(segment_index, validator);
+                        }
+                        if let Some(done) = completed.get_mut(segment_index) {
+                            *done = true;
                         }
                         live_downloaded = progress.total_downloaded();
                         on_progress(live_downloaded, Some(total_size));
@@ -335,15 +345,24 @@ impl ParallelHttpTransport {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
-        // Drain any remaining senders so nobody blocks on a full channel.
+        // Wait for every worker before deciding the outcome. A worker that
+        // panics drops its sender without reporting a result, so a closed
+        // channel alone must never be read as a completed transfer.
+        let workers = join_workers(handles);
+        // Drain any queued events so a late result is not mistaken for progress.
         while rx.try_recv().is_ok() {}
 
         if let Some(error) = failure {
             return Err(error);
         }
+        workers?;
         if cancelled() {
             return Err(TransportError::Cancelled);
         }
+
+        // Every segment must report a result and reach its expected size before
+        // the zero-filled preallocation is published as a finished file.
+        verify_segments(&progress, &completed, &expected_segments)?;
 
         // Final progress save
         progress.save(&request.destination).ok();
@@ -384,7 +403,10 @@ impl ParallelHttpTransport {
         cancelled: Arc<std::sync::atomic::AtomicBool>,
         events: &std::sync::mpsc::Sender<SegmentEvent>,
     ) -> Result<(u64, Option<String>), TransportError> {
-        let segment_size = segment_end - segment_start + 1;
+        let segment_size = segment_len(segment_start, segment_end);
+        if segment_size == 0 {
+            return Ok((0, initial_validator));
+        }
         let mut downloaded = initial_downloaded;
         let mut validator = initial_validator;
 
@@ -539,7 +561,6 @@ impl ParallelHttpTransport {
         writer
             .finish()
             .map_err(|e| TransportError::Network(e.to_string()))?;
-        let _ = segment_index;
         Ok((downloaded, validator))
     }
 
@@ -872,6 +893,59 @@ fn segment_ranges(total_size: u64, segment_count: usize) -> Vec<(u64, u64)> {
     ranges
 }
 
+/// Returns the number of bytes in an inclusive range, or zero when it is empty.
+fn segment_len(start: u64, end: u64) -> u64 {
+    if end < start {
+        return 0;
+    }
+    end - start + 1
+}
+
+/// Joins every worker so a panic cannot pass as a finished segment.
+fn join_workers(handles: Vec<std::thread::JoinHandle<()>>) -> Result<(), TransportError> {
+    let mut panicked = false;
+    for handle in handles {
+        if handle.join().is_err() {
+            panicked = true;
+        }
+    }
+    if panicked {
+        return Err(TransportError::Network(
+            "a download worker terminated unexpectedly".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Rejects a result set unless every segment reported and reached its size.
+fn verify_segments(
+    progress: &SegmentProgress,
+    completed: &[bool],
+    expected: &[u64],
+) -> Result<(), TransportError> {
+    for (index, expected_size) in expected.iter().enumerate() {
+        if !completed.get(index).copied().unwrap_or(false) {
+            return Err(TransportError::Network(format!(
+                "segment {index} did not report a result"
+            )));
+        }
+        let downloaded = progress.segment_downloaded(index);
+        if downloaded != *expected_size {
+            return Err(TransportError::Network(format!(
+                "segment {index} is incomplete: {downloaded} of {expected_size} bytes"
+            )));
+        }
+    }
+    let total_downloaded = progress.total_downloaded();
+    if total_downloaded != progress.total_size {
+        return Err(TransportError::Network(format!(
+            "incomplete download: {total_downloaded} of {} bytes",
+            progress.total_size
+        )));
+    }
+    Ok(())
+}
+
 /// Returns true when a source is safe to split into parallel parts.
 fn should_use_parallel(size: Option<u64>, supports_ranges: bool, segment_count: usize) -> bool {
     supports_ranges && segment_count > 1 && size.is_some_and(|size| size > 1024 * 1024)
@@ -1116,6 +1190,53 @@ mod tests {
     #[test]
     fn segment_ranges_handle_an_empty_file() {
         assert_eq!(segment_ranges(0, 4), vec![(0, 0)]);
+    }
+
+    #[test]
+    fn segment_len_handles_degenerate_and_normal_ranges() {
+        assert_eq!(segment_len(10, 9), 0);
+        assert_eq!(segment_len(0, 0), 1);
+        assert_eq!(segment_len(0, 9), 10);
+    }
+
+    #[test]
+    fn worker_panic_is_reported_instead_of_success() {
+        let handles = vec![std::thread::spawn(|| panic!("worker failure"))];
+
+        assert!(join_workers(handles).is_err());
+    }
+
+    #[test]
+    fn verify_segments_rejects_a_segment_without_a_result() {
+        let mut progress = SegmentProgress::new(20, 2);
+        progress.update_segment(0, 10);
+        progress.update_segment(1, 10);
+
+        let result = verify_segments(&progress, &[true], &[10, 10]);
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn verify_segments_rejects_a_segment_short_of_its_size() {
+        let mut progress = SegmentProgress::new(20, 2);
+        progress.update_segment(0, 10);
+        progress.update_segment(1, 4);
+
+        let result = verify_segments(&progress, &[true, true], &[10, 10]);
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn verify_segments_accepts_a_complete_download() {
+        let mut progress = SegmentProgress::new(20, 2);
+        progress.update_segment(0, 10);
+        progress.update_segment(1, 10);
+
+        let result = verify_segments(&progress, &[true, true], &[10, 10]);
+
+        assert!(result.is_ok());
     }
 
     #[test]
